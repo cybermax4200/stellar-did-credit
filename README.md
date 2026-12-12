@@ -348,7 +348,7 @@ stellar-did-credit/
 
 The `@stellar-did-credit/sdk` package provides a typed client for interacting with the core protocol contracts from a TypeScript application. Configure `governanceId` to use the proposal, voting, execution, and weight-application helpers through `sdk.governance`.
 
-````typescript
+```typescript
 import { StellarDIDCreditSDK } from "@stellar-did-credit/sdk";
 
 const sdk = new StellarDIDCreditSDK({
@@ -368,6 +368,7 @@ if (score) {
 } else {
   console.log("No credit score has been computed for this subject yet.");
 }
+```
 
 > **Note:** `sdk.getScore()` returns `null` if a score has not yet been computed for the subject. Always check for `null` before accessing properties on the returned value.
 
@@ -411,7 +412,7 @@ cd packages/feeder
 cp .env.example .env
 # Edit .env: set FEEDER_SECRET, SUBJECTS, CREDIT_ORACLE_ID, IDENTITY_ORACLE_ID
 pnpm install
-````
+```
 
 ### Run
 
@@ -463,56 +464,20 @@ await feeder.runCycle();
 
 ## Component status
 
-| Component               | Status         | Notes                                |
-| ----------------------- | -------------- | ------------------------------------ |
-| identity-oracle         | ✅ Complete    | All functions implemented and tested |
-| credit-oracle           | ✅ Complete    | Scoring formula live on testnet      |
-| revocation-registry     | ✅ Complete    | Batch revocation supported           |
-| score-range-verifier    | 🚧 In progress | Placeholder VK; real trusted setup required before testnet use. |
-| TypeScript SDK          | 🚧 In progress | `getScore` done, rest open           |
-| Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`  |
-| CLI tool                | ✅ Complete    | `packages/cli`                       |
-| Cross-contract vc_count | 📋 Planned     |                                      |
-| ZK proof layer          | 📋 Research    |                                      |
-| Governance contract     | 📋 Planned     |                                      |
-| Component               | Status         | Notes                                                                |
-| ----------------------- | -------------- | -------------------------------------------------------------------- |
-| identity-oracle         | ✅ Complete    | All functions implemented and tested                                 |
-| credit-oracle           | ✅ Complete    | Scoring formula live on testnet                                      |
-| revocation-registry     | ✅ Complete    | Batch revocation supported                                           |
-| governance              | ✅ Complete    | Admin-registered voter weights, double timelock, see [docs/governance.md](docs/governance.md) |
-| score-range-verifier    | 🚧 In progress | Placeholder VK; real trusted setup required before testnet use.     |
-| TypeScript SDK          | 🚧 In progress | Core identity, credit, revocation, and governance helpers available |
-| Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`                                  |
-| CLI tool                | 📋 Planned     |                                                                      |
-| Cross-contract vc_count | 📋 Planned     |                                                                      |
-| ZK proof layer          | 📋 Research    |                                                                      |
-| Token-weighted DAO vote | 📋 Planned     | Current governance uses admin-assigned weights; token model is future |
 | Component               | Status         | Notes                                                                                         |
 | ----------------------- | -------------- | --------------------------------------------------------------------------------------------- |
 | identity-oracle         | ✅ Complete    | All functions implemented and tested                                                          |
 | credit-oracle           | ✅ Complete    | Scoring formula live on testnet                                                               |
 | revocation-registry     | ✅ Complete    | Batch revocation supported                                                                    |
-| TypeScript SDK          | 🚧 In progress | `getScore` done, rest open                                                                    |
-| Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`                                                           |
-| CLI tool                | ✅ Complete    | `packages/cli`                                                                                |
-| Cross-contract vc_count | 📋 Planned     |                                                                                               |
-| ZK proof layer          | 📋 Research    |                                                                                               |
-| Governance contract     | 📋 Planned     |                                                                                               |
-| Component               | Status         | Notes                                                                                         |
-| ----------------------- | -------------- | --------------------------------------------------------------------                          |
-| identity-oracle         | ✅ Complete    | All functions implemented and tested                                                          |
-| credit-oracle           | ✅ Complete    | Scoring formula live on testnet                                                               |
-| revocation-registry     | ✅ Complete    | Batch revocation supported                                                                    |
 | governance              | ✅ Complete    | Admin-registered voter weights, double timelock, see [docs/governance.md](docs/governance.md) |
+| score-range-verifier    | 🚧 In progress | Placeholder VK; real trusted setup required before testnet use                                |
 | TypeScript SDK          | 🚧 In progress | Core identity, credit, revocation, and governance helpers available                           |
 | Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`                                                           |
-| CLI tool                | 📋 Planned     |                                                                                               |
+| CLI tool                | ✅ Complete    | `packages/cli`                                                                                |
+| ZK circuit              | 🚧 In progress | Circuit and verification-key artifacts in `zk/circuit`                                        |
+| zk-wasm                 | 🚧 In progress | WASM prover package in `packages/zk-wasm`                                                     |
 | Cross-contract vc_count | 📋 Planned     |                                                                                               |
-| ZK proof layer          | 📋 Research    |                                                                                               |
 | Token-weighted DAO vote | 📋 Planned     | Current governance uses admin-assigned weights; token model is future                         |
-
----
 
 ---
 
