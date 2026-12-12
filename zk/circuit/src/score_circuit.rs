@@ -75,6 +75,10 @@ pub struct ScoreWitness {
     pub repayment_rate_score: u32,
     pub repayment_volume_score: u32,
     pub repay_score: u32,
+    /// Remainder of `(repayment_rate_score + repayment_volume_score) / 2`:
+    /// `2 * repay_score + repay_rem == repayment_rate_score + repayment_volume_score`.
+    /// Must be 0 or 1 (bool-constrained in the circuit).
+    pub repay_rem: u32,
     pub composite: u32,
     // Integer-division quotients (witness-provided, constrained by the circuit)
     pub q_volume: u32,
@@ -113,6 +117,7 @@ impl Default for ScoreWitness {
             repayment_rate_score: 0,
             repayment_volume_score: 0,
             repay_score: 0,
+            repay_rem: 0,
             composite: 0,
             q_volume: 0,
             q_cp: 0,
@@ -196,8 +201,9 @@ impl ScoreWitness {
         };
         let q_rv = q(inputs.total_repaid, 100_000_000)?;
         let repayment_volume_score = q_rv.min(100);
-        let repay_score =
-            to_u32((repayment_rate_score as u64 + repayment_volume_score as u64) / 2)?;
+        let repay_sum = repayment_rate_score as u64 + repayment_volume_score as u64;
+        let repay_score = to_u32(repay_sum / 2)?;
+        let repay_rem = (repay_sum % 2) as u32;
 
         let composite = to_u32(
             (vc_score as u64 * inputs.vc_weight as u64
@@ -231,6 +237,7 @@ impl ScoreWitness {
             repayment_rate_score,
             repayment_volume_score,
             repay_score,
+            repay_rem,
             composite,
             q_volume,
             q_cp,
@@ -395,6 +402,9 @@ fn enforce_score_record(
     })?;
     let repay_score =
         UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.repay_score).unwrap_or(0)))?;
+    let repay_rem = FpVar::new_witness(cs.clone(), || {
+        Ok(Fr::from(w.map(|w| w.repay_rem).unwrap_or(0)))
+    })?;
     let composite = UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.composite).unwrap_or(0)))?;
 
     // Integer-division quotients
@@ -548,9 +558,14 @@ fn enforce_score_record(
     prod.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
 
     // ---- Constraint 8: repay_score == (repayment_rate_score + repayment_volume_score) / 2 ----
+    // Integer division with remainder: 2 * repay_score + repay_rem == rr + rv,
+    // with repay_rem boolean (repay_rem * (1 - repay_rem) == 0). Without the
+    // remainder, odd sums (e.g. 70 + 5 = 75) would have no satisfying witness.
+    let repay_rem_one_minus = FpVar::constant(Fr::from(1u32)) - repay_rem.clone();
+    (repay_rem.clone() * repay_rem_one_minus).enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
     let repay_score_fp = uint32_to_fp(&repay_score);
     let rr_plus_rv = rr_score_fp + rv_score_fp;
-    let repay_doubled = repay_score_fp.clone() * FpVar::constant(Fr::from(2u32));
+    let repay_doubled = repay_score_fp.clone() * FpVar::constant(Fr::from(2u32)) + repay_rem;
     repay_doubled.enforce_equal(&rr_plus_rv)?;
 
     // ---- Constraint 9: composite == (vc_score*vc_w + tx_score*tx_w + repay_score*repay_w) / 100 ----
@@ -822,6 +837,7 @@ mod tests {
             repayment_rate_score: 50,
             repayment_volume_score: 100,
             repay_score: 75,
+            repay_rem: 0,
             composite: 67,
             q_volume: 500,
             q_cp: 2,
@@ -879,6 +895,137 @@ mod tests {
         )));
         assert_eq!(derived.score, by_hand.score);
         assert_eq!(derived.composite, by_hand.composite);
+    }
+
+    /// Honest witness with an odd repayment sum: 70 + 5 = 75, so
+    /// `repay_score == 37` and `repay_rem == 1` (issue #1353).
+    fn make_odd_sum_witness() -> ScoreWitness {
+        let inputs = ScoreInputs {
+            vc_points: 50,
+            tx_volume_30d: 50_000_000_000,
+            avg_counterparties: 10,
+            on_time_count: 70,
+            total_count: 100,
+            total_repaid: 500_000_000,
+            vc_weight: 40,
+            tx_weight: 30,
+            repayment_weight: 30,
+            vc_count: 10,
+            last_updated: 1_700_000_000,
+            computed_at_ledger: 1_234_567,
+            stale: false,
+            score_timestamp: 1_700_000_000,
+        };
+        ScoreWitness::from_inputs(&inputs, Fr::from(42u32)).unwrap()
+    }
+
+    #[test]
+    fn odd_repayment_sum_is_satisfied() {
+        let w = make_odd_sum_witness();
+        assert_eq!(w.repayment_rate_score + w.repayment_volume_score, 75);
+        assert_eq!(w.repay_score, 37);
+        assert_eq!(w.repay_rem, 1);
+        assert!(satisfied(ScoreCircuit::new(
+            Some(w.clone()),
+            make_test_public_inputs(&w, 1_700_000_100, 3600)
+        )));
+    }
+
+    #[test]
+    fn odd_repayment_sum_generates_verifiable_proof() {
+        let w = make_odd_sum_witness();
+        assert_eq!(w.score, 602);
+        let p = threshold_inputs(&w, 600);
+        assert!(threshold_satisfied(&w, &p));
+        assert!(threshold_proves_and_verifies(&w, &p));
+    }
+
+    #[test]
+    fn even_repayment_sum_has_zero_remainder() {
+        let w = make_test_witness(); // 50 + 100 = 150
+        assert_eq!(w.repay_rem, 0);
+        assert_eq!(2 * w.repay_score + w.repay_rem, 150);
+        assert!(satisfied(ScoreCircuit::new(
+            Some(w.clone()),
+            make_test_public_inputs(&w, 1_700_000_100, 3600)
+        )));
+        // `from_inputs` agrees with the hand-written witness on the remainder.
+        assert_eq!(reference_witness().repay_rem, 0);
+    }
+
+    /// Table property over derived witnesses: for both parities of
+    /// `repayment_rate_score + repayment_volume_score`, `from_inputs` sets
+    /// `repay_rem == sum % 2` and `2 * repay_score + repay_rem == sum`, and
+    /// the resulting witness satisfies Constraint 8.
+    #[test]
+    fn repay_rem_matches_sum_parity_for_derived_witnesses() {
+        // (on_time_count, total_repaid) pairs covering even and odd sums.
+        for (on_time_count, total_repaid) in [
+            (0u32, 0i128),         // 0 + 0 = 0 (even)
+            (70, 500_000_000),     // 70 + 5 = 75 (odd)
+            (50, 20_000_000_000),  // 50 + 100 = 150 (even)
+            (1, 0),                // 1 + 0 = 1 (odd)
+            (100, 10_000_000_000), // 100 + 100 = 200 (even)
+            (33, 300_000_000),     // 33 + 3 = 36 (even)
+            (33, 400_000_000),     // 33 + 4 = 37 (odd)
+        ] {
+            let inputs = ScoreInputs {
+                on_time_count,
+                total_count: 100,
+                total_repaid,
+                vc_weight: 40,
+                tx_weight: 30,
+                repayment_weight: 30,
+                vc_count: 10,
+                last_updated: 1_700_000_000,
+                computed_at_ledger: 1_234_567,
+                score_timestamp: 1_700_000_000,
+                ..Default::default()
+            };
+            let w = ScoreWitness::from_inputs(&inputs, Fr::from(42u32)).unwrap();
+            let sum = w.repayment_rate_score + w.repayment_volume_score;
+            assert_eq!(w.repay_rem, sum % 2, "sum {sum}");
+            assert_eq!(2 * w.repay_score + w.repay_rem, sum, "sum {sum}");
+            assert!(
+                threshold_satisfied(&w, &threshold_inputs(&w, 0)),
+                "sum {sum} must satisfy the circuit"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_repay_rem_is_rejected() {
+        // Odd sum with remainder forced to 0: 2 * 37 + 0 != 75.
+        let odd = make_odd_sum_witness();
+        let forged = tampered(&odd, |w| w.repay_rem = 0);
+        assert!(!threshold_satisfied(
+            &forged,
+            &threshold_inputs(&forged, 600)
+        ));
+
+        // Even sum with remainder forced to 1: 2 * 75 + 1 != 150.
+        let even = reference_witness();
+        let forged = tampered(&even, |w| w.repay_rem = 1);
+        assert!(!threshold_satisfied(
+            &forged,
+            &threshold_inputs(&forged, 600)
+        ));
+    }
+
+    #[test]
+    fn repay_rem_above_one_is_rejected_even_when_equation_holds() {
+        // 2 * 74 + 2 == 50 + 100, but 2 is not boolean. Composite/score are
+        // adjusted to stay consistent with repay_score == 74 so that only the
+        // `r * (1 - r) == 0` constraint can reject this witness.
+        let mut forged = reference_witness();
+        forged.repay_score = 74;
+        forged.repay_rem = 2;
+        forged.composite = 66;
+        forged.score = 663;
+        assert!(!threshold_satisfied(
+            &forged,
+            &threshold_inputs(&forged, 600)
+        ));
     }
 
     #[test]
