@@ -9,6 +9,7 @@ This guide covers the planning, security, and operational requirements for deplo
 - [Mainnet deployment workflow](#mainnet-deployment-workflow)
 - [Pre-deployment security checklist](#pre-deployment-security-checklist)
 - [Admin key ceremony](#admin-key-ceremony)
+- [Trusted setup VK prerequisite](#trusted-setup-vk-prerequisite)
 - [Initial scoring weight configuration](#initial-scoring-weight-configuration)
 - [Feeder and lender onboarding](#feeder-and-lender-onboarding)
 - [Contract upgrade path](#contract-upgrade-path)
@@ -26,10 +27,12 @@ The deployment script (`scripts/deploy.sh`) now strictly enforces the deployment
 1. **Deploy CreditOracle** — The credit scoring contract. Sets admin and default scoring weights.
 2. **Deploy IdentityOracle** — The identity/credential contract. Sets admin only.
 3. **Deploy RevocationRegistry** — The global revocation registry. Sets admin only.
-4. **Initialize Contracts** — Calls `initialize` on all three contracts to securely set the admin state.
-5. **Call `set_revocation_registry` on IdentityOracle** — Passes the deployed RevocationRegistry contract address. The script validates that this step completes successfully. **Without this step, the protocol would silently ignore all global revocations and produce broken state.**
-6. **Call `set_identity_oracle` on CreditOracle** — Passes the deployed IdentityOracle contract address to enable live cross-contract VC count lookups.
-7. **Verify Deployment** — Automatically runs `scripts/verify-deployment.sh` to confirm proper network links.
+4. **Deploy Governance** — The governance contract. Sets admin and credit-oracle target.
+5. **Initialize Contracts** — Calls `initialize` on all four contracts to securely set the admin state.
+6. **Call `set_revocation_registry` on IdentityOracle** — Passes the deployed RevocationRegistry contract address. The script validates that this step completes successfully. **Without this step, the protocol would silently ignore all global revocations and produce broken state.**
+7. **Call `set_identity_oracle` on CreditOracle** — Passes the deployed IdentityOracle contract address to enable live cross-contract VC count lookups.
+8. **Deploy and configure score-range-verifier** — Deploy the score-range-verifier contract and set up the trusted verification key (VK). See the [trusted setup](#trusted-setup-vk-prerequisite) section below.
+9. **Verify Deployment** — Automatically runs `scripts/verify-deployment.sh` to confirm proper network links.
 
 ### Failure modes when registry is missing
 
@@ -244,6 +247,26 @@ Before mainnet deployment, rehearse the admin key ceremony on testnet:
 3. Test issuer registration (register_issuer) and weight proposal (propose_weights) flows
 4. Document exact steps so the mainnet ceremony can be executed identically
 5. Time the operation — admin actions should complete within a known window
+
+---
+
+### Trusted setup VK prerequisite
+
+The `score-range-verifier` contract uses a Groth16 verification key (VK) for proof verification. **The embedded VK in the contract is generated from a public seed and is suitable only for development and testing; it must not be used in production.**
+
+Before deploying `score-range-verifier` to mainnet:
+
+1. **Run a multi-party Groth16 ceremony** to produce a production VK (see `docs/zk-trusted-setup.md` for the ceremony pipeline).
+2. **Replace the embedded verification key** in `contracts/score-range-verifier/src/lib.rs` with the produced VK.
+3. **Regenerate proof fixtures** that depend on the verification key.
+4. **Verify the ceremony** by running `cargo test -p score-range-verifier` to confirm proofs validate against the on-chain verifier.
+5. **Publish the proving key and transcript** for auditability.
+
+### Phase 1: Powers of tau (future work)
+
+A full production key requires a multi-party Phase 1 ceremony (powers of tau). Until then, the development VK from the public seed must be replaced through a formal ceremony process before any production deployment.
+
+*Warning: Using the development VK in production exposes the protocol to proof-forgery attacks if the Phase 1 secrets are ever compromised.*
 
 ---
 

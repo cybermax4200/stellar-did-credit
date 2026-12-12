@@ -21,13 +21,6 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 
 ### 1. Identity Oracle Events
 
-#### Initialized
-
-- **Topic:** `[Symbol("Initialized")]`
-- **Data:** `admin: Address`
-- **Emitted When:** The contract is initialized with an admin address.
-- **Note:** Emitted exactly once — the `AlreadyInitialized` error prevents re-initialization.
-
 #### DIDAnch
 
 - **Topic:** `[Symbol("DIDAnch")]`
@@ -54,7 +47,7 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Topic:** `[Symbol("VCAnch")]`
 - **Data:** `(issuer: Address, subject: Address, vc_hash: BytesN<32>)`
 - **Emitted When:** A trusted issuer anchors a new Verifiable Credential for a subject.
-- **feeder Action:** Trigger sync for `subject` (fetch new VC count, submit `set_vc_count`).
+- **feeder Action:** Trigger sync for `subject` (fetch new VC count, submit `set_vc_count`). **Note:** `set_vc_count` is deprecated — the identity-oracle now provides the authoritative VC count via `get_active_vc_count`. Feeders may still call it for backward compatibility, but new deployments should rely on the on-chain count.
 
 #### RevocationRegistryUpdated
 
@@ -73,20 +66,13 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 
 ### 2. Revocation Registry Events
 
-#### Initialized
-
-- **Topic:** `[Symbol("Initialized")]`
-- **Data:** `admin: Address`
-- **Emitted When:** The contract is initialized with an admin address.
-- **Note:** Emitted exactly once — the `AlreadyInitialized` error prevents re-initialization.
-
 #### Revoked
 
 - **Topic:** `[Symbol("Revoked")]`
-- **Data:** `(issuer: Address, vc_hash: BytesN<32>)`
+- **Data:** `(issuer: Address, vc_hash: BytesN<32>, reason: String)`
 - **Emitted When:** An issuer revokes a single VC hash, or for each individual VC hash revoked during `batch_revoke`.
 - **Note:** The payload carries no `subject` — the registry stores revocations keyed only by `vc_hash`. The subject forwarded to `revoke` is recorded through the identity-oracle's `mark_vc_revoked`; indexers can resolve per-subject revocations with `IdentityOracle::list_revoked_for_subject(subject)`.
-- **feeder Action:** Map the `vc_hash` to the subject, decrement their VC count, and submit `set_vc_count` to the credit oracle.
+- **feeder Action:** Map the `vc_hash` to the subject, decrement their VC count, and submit `set_vc_count` to the credit oracle. The `reason` field provides additional context for the revocation. **Note:** `set_vc_count` is deprecated — the identity-oracle now provides the authoritative VC count via `get_active_vc_count`. Feeders may still call it for backward compatibility, but new deployments should rely on the on-chain count.
 
 #### BatchRev
 
