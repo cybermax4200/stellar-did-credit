@@ -155,7 +155,7 @@ DID documents are JSON-LD files stored on IPFS. They MUST comply with the W3C DI
 }
 ```
 
-### 2.3 JSON Schema Validation
+### 2.5 JSON Schema Validation
 
 The JSON-LD document SHOULD validate against a JSON Schema to ensure structural integrity. Key validation rules:
 
@@ -227,11 +227,11 @@ Reasons may be empty and are limited to 256 bytes. For example: `"Key compromise
 
 #### 3.4.1 Shared Deactivation Core (`deactivate_core`)
 
-When either `deactivate_did` or `deactivate_identity` is invoked, the contract executes [`deactivate_core`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L398), which enforces the following state transitions:
+When either `deactivate_did` or `deactivate_identity` is invoked, the contract executes [`deactivate_core`](../contracts/identity-oracle/src/lib.rs#L398), which enforces the following state transitions:
 
-1. **Sets Deactivation Flag**: Writes `true` to `DataKey::Deactivated(subject)` in persistent storage. As a result, [`is_deactivated(subject)`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L907) returns `true`, and [`is_verified(subject)`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L978) immediately returns `false`.
+1. **Sets Deactivation Flag**: Writes `true` to `DataKey::Deactivated(subject)` in persistent storage. As a result, [`is_deactivated(subject)`](../contracts/identity-oracle/src/lib.rs#L907) returns `true`, and [`is_verified(subject)`](../contracts/identity-oracle/src/lib.rs#L978) immediately returns `false`.
 2. **Revokes All Anchored Verifiable Credentials**: Iterates over all active credential anchors (`DataKey::VCAnchors(subject)`) and transitions each record to `revoked = true`.
-3. **Clears Active VC Count**: Resets `DataKey::ActiveVCCount(subject)` to `0`, ensuring [`get_vc_count(subject)`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L998) returns `0`.
+3. **Clears Active VC Count**: Resets `DataKey::ActiveVCCount(subject)` to `0`, ensuring [`get_vc_count(subject)`](../contracts/identity-oracle/src/lib.rs#L998) returns `0`.
 4. **Bumps Protocol Revocation Counter**: Increments the protocol-wide `total_vcs_revoked` metric by the count of active VCs transitioned to revoked.
 5. **Records State Change Timestamp**: Updates `DataKey::LastStateChange(subject)` with the current ledger sequence (`env.ledger().sequence()`). Downstream contracts such as `credit-oracle` rely on this timestamp to invalidate cached credit scores.
 
@@ -269,7 +269,7 @@ The `_with_reason` entry points take `(subject, reason)`; `deactivate_did_with_r
 
 #### 3.4.4 State Restoration via `reactivate_identity`
 
-A subject who previously deactivated their identity can restore active status by calling [`reactivate_identity(subject)`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L961) with valid subject authorization (`subject.require_auth()`).
+A subject who previously deactivated their identity can restore active status by calling [`reactivate_identity(subject)`](../contracts/identity-oracle/src/lib.rs#L961) with valid subject authorization (`subject.require_auth()`).
 
 ```
 [ Active Identity ]
@@ -289,13 +289,13 @@ A subject who previously deactivated their identity can restore active status by
 
 **State semantics of `reactivate_identity`:**
 1. **What is restored:**
-   - Clears `DataKey::Deactivated(subject)`, causing [`is_deactivated(subject)`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L907) to return `false`.
+   - Clears `DataKey::Deactivated(subject)`, causing [`is_deactivated(subject)`](../contracts/identity-oracle/src/lib.rs#L907) to return `false`.
    - Records the state change ledger sequence in `DataKey::LastStateChange(subject)`.
    - Emits `IdReact` event (`topic: [Symbol("IdReact")], data: subject`).
    - If the identity was deactivated via `deactivate_identity`, the DID document CID remained in storage throughout and is immediately resolvable.
 2. **What is NOT restored (Critical for Integrators):**
    - **Verifiable Credentials Remain Revoked:** Calling `reactivate_identity` does **not** un-revoke previously revoked VCs. All historical records remain `revoked = true` to prevent replaying stale or invalidated credentials. Issuers must explicitly issue and anchor new credentials via `anchor_vc` or `anchor_vc_typed`.
-   - **DID Document after `deactivate_did`:** If the subject was deactivated using `deactivate_did`, the DID document CID was removed from persistent storage. `reactivate_identity` does **not** restore the document CID; the subject must call [`anchor_did(subject, did_doc_cid)`](file:///Users/tejaschavan1907/stellar-did-credit/contracts/identity-oracle/src/lib.rs#L702) to re-anchor their DID document.
+   - **DID Document after `deactivate_did`:** If the subject was deactivated using `deactivate_did`, the DID document CID was removed from persistent storage. `reactivate_identity` does **not** restore the document CID; the subject must call [`anchor_did(subject, did_doc_cid)`](../contracts/identity-oracle/src/lib.rs#L702) to re-anchor their DID document.
 
 ### 3.5 Verifiable Credential Verification
 
