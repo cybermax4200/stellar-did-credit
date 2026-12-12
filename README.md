@@ -237,7 +237,7 @@ Full formula documentation with worked examples: [docs/scoring-spec.md](docs/sco
 
 - Rust stable — `rustup update stable`
 - `stellar-cli` 21+ — `cargo install --locked stellar-cli --features opt`
-- Node.js 18+ and pnpm — `npm install -g pnpm`
+- Node.js 20+ and pnpm — `npm install -g pnpm`
 - A funded Stellar testnet account — `stellar keys generate --global deployer --network testnet`
 
 ### Setup
