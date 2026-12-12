@@ -139,6 +139,20 @@ export type DisputeEventType = "DsptFild" | "DsptRslv" | "DsptRjct" | "DsptExpr"
 export type DisputeStatus = "Pending" | "Resolved" | "Rejected" | "Expired";
 
 /**
+ * Contract targets accepted by the generic admin/pause/storage helpers
+ * (`proposeNewAdmin`, `acceptAdmin`, `isPaused`, `maintainStorage`).
+ * Each name resolves to the contract ID configured on {@link ProtocolConfig}.
+ */
+export type ContractTarget =
+  | "identity-oracle"
+  | "credit-oracle"
+  | "revocation-registry"
+  | "governance";
+
+/** Contracts that implement `propose_new_admin` / `accept_admin` / `is_paused`. */
+export type AdminContractTarget = Exclude<ContractTarget, "governance">;
+
+/**
  * A score event emitted by the credit-oracle on every successful
  * `compute_score` call, as delivered by
  * {@link StellarDIDCreditSDK.subscribeToScoreEvents}.
@@ -3843,6 +3857,382 @@ export class StellarDIDCreditSDK {
       contract.call("unpause", new Address(publicKey).toScVal()),
       "unpauseRevocationRegistry",
     );
+  }
+
+  /**
+   * Propose a new admin for a contract (step 1 of the two-step transfer).
+   *
+   * Submits a signed `propose_new_admin` transaction to the target contract.
+   * The current admin is unchanged until the proposed admin calls
+   * {@link StellarDIDCreditSDK.acceptAdmin}. Requires the current admin
+   * keypair to authorize the operation.
+   *
+   * @param contract - Contract target name (for example `"identity-oracle"`,
+   *   `"credit-oracle"` or `"revocation-registry"`), an alias such as
+   *   `"creditOracle"`, or a configured contract ID from {@link ProtocolConfig}
+   * @param adminKeypair - Stellar keypair (or object with publicKey) of the current admin
+   * @param newAdmin - Stellar G.../C... address of the proposed admin, or a keypair for it
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async proposeNewAdmin(
+    contract: ContractTarget | string,
+    adminKeypair: KeypairLike,
+    newAdmin: string | KeypairLike,
+  ): Promise<string> {
+    const target = this.resolveContractTarget(contract);
+    const newAdminAddress = this.resolveAdminAddress(newAdmin, "newAdmin");
+    const contractInstance = new Contract(target.contractId);
+    return this.submitContractTransaction(
+      adminKeypair,
+      target.name,
+      contractInstance.call(
+        "propose_new_admin",
+        new Address(newAdminAddress).toScVal(),
+      ),
+      "proposeNewAdmin",
+    );
+  }
+
+  /**
+   * Accept a pending two-step admin transfer (step 2).
+   *
+   * Submits a signed `accept_admin` transaction to the target contract. The
+   * signer must be the address previously proposed via
+   * {@link StellarDIDCreditSDK.proposeNewAdmin}; the contract promotes it to
+   * admin and clears the pending entry. Requires the new admin keypair to
+   * authorize the operation.
+   *
+   * @param contract - Contract target name, alias, or configured contract ID
+   *   (see {@link StellarDIDCreditSDK.proposeNewAdmin})
+   * @param newAdminKeypair - Stellar keypair (or object with publicKey) of the proposed admin
+   * @param newAdmin - Optional explicit admin address to accept as; defaults to
+   *   the public key of `newAdminKeypair`
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async acceptAdmin(
+    contract: ContractTarget | string,
+    newAdminKeypair: KeypairLike,
+    newAdmin?: string | KeypairLike,
+  ): Promise<string> {
+    const target = this.resolveContractTarget(contract);
+    const newAdminAddress = this.resolveAdminAddress(
+      newAdmin ?? newAdminKeypair,
+      "newAdmin",
+    );
+    const contractInstance = new Contract(target.contractId);
+    return this.submitContractTransaction(
+      newAdminKeypair,
+      target.name,
+      contractInstance.call(
+        "accept_admin",
+        new Address(newAdminAddress).toScVal(),
+      ),
+      "acceptAdmin",
+    );
+  }
+
+  /**
+   * Check whether a contract is paused.
+   *
+   * Uses a read-only simulation (no signing required) against the target
+   * contract's `is_paused` entry point.
+   *
+   * @param contract - Contract target name, alias, or configured contract ID
+   *   (see {@link StellarDIDCreditSDK.proposeNewAdmin})
+   * @returns `true` when the contract is paused, otherwise `false`
+   */
+  async isPaused(contract: ContractTarget | string): Promise<boolean> {
+    return this.simulateIsPaused(this.resolveContractTarget(contract));
+  }
+
+  /**
+   * Extend a contract's storage TTL so its configuration does not expire.
+   *
+   * Submits a signed `maintain_storage` transaction to the target contract.
+   * The contract requires the stored admin to authorize the call, so the
+   * caller keypair must be the current admin.
+   *
+   * @param contract - Contract target name, alias, or configured contract ID
+   *   (see {@link StellarDIDCreditSDK.proposeNewAdmin})
+   * @param callerKeypair - Stellar keypair (or object with publicKey) of the contract admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async maintainStorage(
+    contract: ContractTarget | string,
+    callerKeypair: KeypairLike,
+  ): Promise<string> {
+    const target = this.resolveContractTarget(contract);
+    const contractInstance = new Contract(target.contractId);
+    return this.submitContractTransaction(
+      callerKeypair,
+      target.name,
+      contractInstance.call("maintain_storage"),
+      "maintainStorage",
+    );
+  }
+
+  /**
+   * Propose a new identity-oracle admin. See {@link StellarDIDCreditSDK.proposeNewAdmin}.
+   *
+   * @param adminKeypair - Stellar keypair (or object with publicKey) of the current admin
+   * @param newAdmin - Address (or keypair) of the proposed admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async proposeNewAdminIdentityOracle(
+    adminKeypair: KeypairLike,
+    newAdmin: string | KeypairLike,
+  ): Promise<string> {
+    return this.proposeNewAdmin("identity-oracle", adminKeypair, newAdmin);
+  }
+
+  /**
+   * Propose a new credit-oracle admin. See {@link StellarDIDCreditSDK.proposeNewAdmin}.
+   *
+   * @param adminKeypair - Stellar keypair (or object with publicKey) of the current admin
+   * @param newAdmin - Address (or keypair) of the proposed admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async proposeNewAdminCreditOracle(
+    adminKeypair: KeypairLike,
+    newAdmin: string | KeypairLike,
+  ): Promise<string> {
+    return this.proposeNewAdmin("credit-oracle", adminKeypair, newAdmin);
+  }
+
+  /**
+   * Propose a new revocation-registry admin. See {@link StellarDIDCreditSDK.proposeNewAdmin}.
+   *
+   * @param adminKeypair - Stellar keypair (or object with publicKey) of the current admin
+   * @param newAdmin - Address (or keypair) of the proposed admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async proposeNewAdminRevocationRegistry(
+    adminKeypair: KeypairLike,
+    newAdmin: string | KeypairLike,
+  ): Promise<string> {
+    return this.proposeNewAdmin("revocation-registry", adminKeypair, newAdmin);
+  }
+
+  /**
+   * Accept a pending identity-oracle admin transfer. See {@link StellarDIDCreditSDK.acceptAdmin}.
+   *
+   * @param newAdminKeypair - Stellar keypair (or object with publicKey) of the proposed admin
+   * @param newAdmin - Optional explicit admin address; defaults to the keypair public key
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async acceptAdminIdentityOracle(
+    newAdminKeypair: KeypairLike,
+    newAdmin?: string | KeypairLike,
+  ): Promise<string> {
+    return this.acceptAdmin("identity-oracle", newAdminKeypair, newAdmin);
+  }
+
+  /**
+   * Accept a pending credit-oracle admin transfer. See {@link StellarDIDCreditSDK.acceptAdmin}.
+   *
+   * @param newAdminKeypair - Stellar keypair (or object with publicKey) of the proposed admin
+   * @param newAdmin - Optional explicit admin address; defaults to the keypair public key
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async acceptAdminCreditOracle(
+    newAdminKeypair: KeypairLike,
+    newAdmin?: string | KeypairLike,
+  ): Promise<string> {
+    return this.acceptAdmin("credit-oracle", newAdminKeypair, newAdmin);
+  }
+
+  /**
+   * Accept a pending revocation-registry admin transfer. See {@link StellarDIDCreditSDK.acceptAdmin}.
+   *
+   * @param newAdminKeypair - Stellar keypair (or object with publicKey) of the proposed admin
+   * @param newAdmin - Optional explicit admin address; defaults to the keypair public key
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async acceptAdminRevocationRegistry(
+    newAdminKeypair: KeypairLike,
+    newAdmin?: string | KeypairLike,
+  ): Promise<string> {
+    return this.acceptAdmin("revocation-registry", newAdminKeypair, newAdmin);
+  }
+
+  /**
+   * Check whether the identity-oracle is paused. See {@link StellarDIDCreditSDK.isPaused}.
+   *
+   * @returns `true` when the contract is paused, otherwise `false`
+   */
+  async isPausedIdentityOracle(): Promise<boolean> {
+    return this.isPaused("identity-oracle");
+  }
+
+  /** Alias for {@link StellarDIDCreditSDK.isPausedIdentityOracle}. */
+  async isIdentityOraclePaused(): Promise<boolean> {
+    return this.isPausedIdentityOracle();
+  }
+
+  /**
+   * Check whether the credit-oracle is paused. See {@link StellarDIDCreditSDK.isPaused}.
+   *
+   * @returns `true` when the contract is paused, otherwise `false`
+   */
+  async isPausedCreditOracle(): Promise<boolean> {
+    return this.isPaused("credit-oracle");
+  }
+
+  /** Alias for {@link StellarDIDCreditSDK.isPausedCreditOracle}. */
+  async isCreditOraclePaused(): Promise<boolean> {
+    return this.isPausedCreditOracle();
+  }
+
+  /**
+   * Check whether the revocation-registry is paused. See {@link StellarDIDCreditSDK.isPaused}.
+   *
+   * @returns `true` when the contract is paused, otherwise `false`
+   */
+  async isPausedRevocationRegistry(): Promise<boolean> {
+    return this.isPaused("revocation-registry");
+  }
+
+  /** Alias for {@link StellarDIDCreditSDK.isPausedRevocationRegistry}. */
+  async isRevocationRegistryPaused(): Promise<boolean> {
+    return this.isPausedRevocationRegistry();
+  }
+
+  /**
+   * Extend the identity-oracle storage TTL. See {@link StellarDIDCreditSDK.maintainStorage}.
+   *
+   * @param callerKeypair - Stellar keypair (or object with publicKey) of the contract admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async maintainStorageIdentityOracle(
+    callerKeypair: KeypairLike,
+  ): Promise<string> {
+    return this.maintainStorage("identity-oracle", callerKeypair);
+  }
+
+  /**
+   * Extend the credit-oracle storage TTL. See {@link StellarDIDCreditSDK.maintainStorage}.
+   *
+   * @param callerKeypair - Stellar keypair (or object with publicKey) of the contract admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async maintainStorageCreditOracle(
+    callerKeypair: KeypairLike,
+  ): Promise<string> {
+    return this.maintainStorage("credit-oracle", callerKeypair);
+  }
+
+  /**
+   * Extend the revocation-registry storage TTL. See {@link StellarDIDCreditSDK.maintainStorage}.
+   *
+   * @param callerKeypair - Stellar keypair (or object with publicKey) of the contract admin
+   * @returns Transaction hash after successful ledger confirmation
+   */
+  async maintainStorageRevocationRegistry(
+    callerKeypair: KeypairLike,
+  ): Promise<string> {
+    return this.maintainStorage("revocation-registry", callerKeypair);
+  }
+
+  private resolveContractTarget(contract: ContractTarget | string): {
+    name: ContractTarget;
+    contractId: string;
+  } {
+    if (typeof contract !== "string" || !contract.trim()) {
+      throw new Error(
+        'Unknown contract target: expected "identity-oracle", "credit-oracle", "revocation-registry" or "governance", or a configured contract ID',
+      );
+    }
+    const trimmed = contract.trim();
+    const normalized = trimmed.toLowerCase().replace(/[-_]/g, "");
+    const byAlias: Record<string, ContractTarget> = {
+      identityoracle: "identity-oracle",
+      identity: "identity-oracle",
+      identityoracleid: "identity-oracle",
+      creditoracle: "credit-oracle",
+      credit: "credit-oracle",
+      creditoracleid: "credit-oracle",
+      revocationregistry: "revocation-registry",
+      revocation: "revocation-registry",
+      revocationregistryid: "revocation-registry",
+      governance: "governance",
+      governanceid: "governance",
+    };
+    const name = byAlias[normalized];
+    if (name) {
+      return { name, contractId: this.contractIdForTarget(name) };
+    }
+    const candidates: Array<[ContractTarget, string | undefined]> = [
+      ["identity-oracle", this.config.identityOracleId],
+      ["credit-oracle", this.config.creditOracleId],
+      ["revocation-registry", this.config.revocationRegistryId],
+      ["governance", this.config.governanceId],
+    ];
+    for (const [candidateName, contractId] of candidates) {
+      if (contractId && trimmed === contractId) {
+        return { name: candidateName, contractId };
+      }
+    }
+    throw new Error(
+      `Unknown contract target: ${contract}. Expected "identity-oracle", "credit-oracle", "revocation-registry" or "governance", or a configured contract ID`,
+    );
+  }
+
+  private contractIdForTarget(name: ContractTarget): string {
+    switch (name) {
+      case "identity-oracle":
+        return this.config.identityOracleId;
+      case "credit-oracle":
+        return this.config.creditOracleId;
+      case "revocation-registry":
+        return this.config.revocationRegistryId;
+      case "governance":
+        return this.config.governanceId as string;
+    }
+  }
+
+  private resolveAdminAddress(
+    value: string | KeypairLike,
+    label: string,
+  ): string {
+    const address =
+      typeof value === "string" ? value.trim() : getPublicKey(value)?.trim();
+    if (!address) {
+      throw new Error(`${label} must be a non-empty address or keypair`);
+    }
+    return address;
+  }
+
+  private async simulateIsPaused(target: {
+    name: ContractTarget;
+    contractId: string;
+  }): Promise<boolean> {
+    const contract = new Contract(target.contractId);
+    const sourceAccount = new Account(this.config.simAccount, "0");
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: this.config.baseFee || BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(contract.call("is_paused"))
+      .setTimeout(this.config.timeoutSeconds ?? 30)
+      .build();
+
+    const sim = await this.server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(sim)) {
+      throwContractError(sim.error, target.name);
+    }
+    if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
+      throw new Error("Simulation returned unexpected response");
+    }
+
+    const retval = sim.result?.retval;
+    if (!retval) {
+      throw new Error("No return value in simulation result");
+    }
+    const value = scValToNative(retval);
+    if (typeof value !== "boolean") {
+      throw new Error("is_paused returned a non-boolean result");
+    }
+    return value;
   }
 
   /**

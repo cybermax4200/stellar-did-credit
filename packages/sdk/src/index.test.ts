@@ -5302,3 +5302,463 @@ describe("event subscription convenience methods", () => {
     });
   });
 });
+
+describe("two-step admin transfer, isPaused and maintainStorage helpers", () => {
+  const config = {
+    ...mockConfig,
+    identityOracleId: "CIDENTITYORACLEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    creditOracleId: "CCREDITORACLEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    revocationRegistryId:
+      "CREVOCATIONREGISTRYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    governanceId: "CGOVERNANCEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  };
+  const adminKeypair = {
+    publicKey: () => "GADMINAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  };
+  const newAdminAddress =
+    "GNEWADMINAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const newAdminKeypair = {
+    publicKey: () => newAdminAddress,
+  };
+
+  beforeEach(() => {
+    jest.useRealTimers();
+    mockSimulateTransaction.mockReset();
+    mockGetAccount.mockReset();
+    mockSendTransaction.mockReset();
+    mockGetTransaction.mockReset();
+    mockContractCalls.length = 0;
+    mockLastContractCall = undefined;
+    mockGetAccount.mockResolvedValue({ sequenceNumber: () => "1" });
+    mockSendTransaction.mockResolvedValue({
+      status: "PENDING",
+      hash: "mock-tx-hash",
+    });
+    mockGetTransaction.mockResolvedValue({ status: "SUCCESS" });
+    (
+      jest.requireMock("@stellar/stellar-sdk").SorobanRpc.Server as jest.Mock
+    ).mockClear();
+  });
+
+  function simulateWriteSuccess() {
+    mockSimulateTransaction.mockResolvedValueOnce({
+      result: { retval: { value: null } },
+    });
+  }
+
+  it("proposeNewAdmin submits propose_new_admin to identity-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdmin("identity-oracle", adminKeypair as never, newAdminAddress),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "propose_new_admin",
+      args: [{ address: newAdminAddress }],
+    });
+    expect(mockGetAccount).toHaveBeenCalledWith(adminKeypair.publicKey());
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("proposeNewAdmin submits propose_new_admin to credit-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdmin("credit-oracle", adminKeypair as never, newAdminAddress),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "propose_new_admin",
+      args: [{ address: newAdminAddress }],
+    });
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("proposeNewAdmin submits propose_new_admin to revocation-registry", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdmin(
+        "revocation-registry",
+        adminKeypair as never,
+        newAdminAddress,
+      ),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "propose_new_admin",
+      args: [{ address: newAdminAddress }],
+    });
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("proposeNewAdmin derives the address from a new-admin keypair object", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdmin(
+        "identity-oracle",
+        adminKeypair as never,
+        newAdminKeypair as never,
+      ),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]?.args).toEqual([{ address: newAdminAddress }]);
+  });
+
+  it("proposeNewAdmin rejects an empty new admin before any network call", async () => {
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdmin("identity-oracle", adminKeypair as never, "  "),
+    ).rejects.toThrow("newAdmin must be a non-empty address or keypair");
+    expect(mockSimulateTransaction).not.toHaveBeenCalled();
+    expect(mockSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("acceptAdmin submits accept_admin to identity-oracle with the new admin address", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.acceptAdmin("identity-oracle", newAdminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "accept_admin",
+      args: [{ address: newAdminAddress }],
+    });
+    expect(mockGetAccount).toHaveBeenCalledWith(newAdminAddress);
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("acceptAdmin submits accept_admin to credit-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.acceptAdmin("credit-oracle", newAdminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "accept_admin",
+      args: [{ address: newAdminAddress }],
+    });
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("acceptAdmin submits accept_admin to revocation-registry", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.acceptAdmin("revocation-registry", newAdminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "accept_admin",
+      args: [{ address: newAdminAddress }],
+    });
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("isPaused returns true for identity-oracle without sending a transaction", async () => {
+    mockSimulateTransaction.mockResolvedValueOnce({
+      result: { retval: { value: true } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPaused("identity-oracle")).resolves.toBe(true);
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "is_paused",
+      args: [],
+    });
+    expect(mockSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("isPaused returns false for credit-oracle given a configured contract ID", async () => {
+    mockSimulateTransaction.mockResolvedValueOnce({
+      result: { retval: { value: false } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPaused(config.creditOracleId)).resolves.toBe(false);
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "is_paused",
+      args: [],
+    });
+    expect(mockSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("isPaused returns true for revocation-registry", async () => {
+    mockSimulateTransaction.mockResolvedValueOnce({
+      result: { retval: { value: true } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPaused("revocation-registry")).resolves.toBe(true);
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "is_paused",
+      args: [],
+    });
+  });
+
+  it("isPaused rejects a non-boolean is_paused result", async () => {
+    mockSimulateTransaction.mockResolvedValueOnce({
+      result: { retval: { value: "yes" } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPaused("identity-oracle")).rejects.toThrow(
+      "is_paused returned a non-boolean result",
+    );
+  });
+
+  it("isPaused surfaces an unexpected simulation response", async () => {
+    mockSimulateTransaction.mockResolvedValueOnce({});
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPaused("credit-oracle")).rejects.toThrow(
+      "Simulation returned unexpected response",
+    );
+  });
+
+  it("maintainStorage submits maintain_storage to identity-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.maintainStorage("identity-oracle", adminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "maintain_storage",
+      args: [],
+    });
+    expect(mockSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("maintainStorage submits maintain_storage to credit-oracle by alias", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.maintainStorage("creditOracle", adminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "maintain_storage",
+      args: [],
+    });
+  });
+
+  it("maintainStorage submits maintain_storage to revocation-registry", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.maintainStorage("revocation-registry", adminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "maintain_storage",
+      args: [],
+    });
+  });
+
+  it("rejects an unknown contract target before any network call", async () => {
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdmin("unknown-contract", adminKeypair as never, newAdminAddress),
+    ).rejects.toThrow(/Unknown contract target/);
+    await expect(sdk.isPaused("unknown-contract")).rejects.toThrow(
+      /Unknown contract target/,
+    );
+    await expect(
+      sdk.maintainStorage("unknown-contract", adminKeypair as never),
+    ).rejects.toThrow(/Unknown contract target/);
+    await expect(
+      sdk.acceptAdmin("unknown-contract", newAdminKeypair as never),
+    ).rejects.toThrow(/Unknown contract target/);
+    expect(mockSimulateTransaction).not.toHaveBeenCalled();
+    expect(mockSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("surfaces typed errors for identity, credit and revocation simulation failures", async () => {
+    const sdk = new StellarDIDCreditSDK(config);
+
+    mockSimulateTransaction.mockResolvedValueOnce({
+      error: "HostError: Error(Contract, #2)",
+    });
+    await expect(
+      sdk.proposeNewAdmin("identity-oracle", adminKeypair as never, newAdminAddress),
+    ).rejects.toThrow(IdentityOracleError);
+
+    mockSimulateTransaction.mockResolvedValueOnce({
+      error: "HostError: Error(Contract, #2)",
+    });
+    await expect(
+      sdk.acceptAdmin("credit-oracle", newAdminKeypair as never),
+    ).rejects.toThrow(CreditOracleError);
+
+    mockSimulateTransaction.mockResolvedValueOnce({
+      error: "HostError: Error(Contract, #2)",
+    });
+    await expect(
+      sdk.maintainStorage("revocation-registry", adminKeypair as never),
+    ).rejects.toThrow(RevocationRegistryError);
+
+    expect(mockSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("proposeNewAdminIdentityOracle submits propose_new_admin to identity-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdminIdentityOracle(adminKeypair as never, newAdminAddress),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "propose_new_admin",
+      args: [{ address: newAdminAddress }],
+    });
+  });
+
+  it("proposeNewAdminCreditOracle submits propose_new_admin to credit-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdminCreditOracle(adminKeypair as never, newAdminAddress),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "propose_new_admin",
+      args: [{ address: newAdminAddress }],
+    });
+  });
+
+  it("proposeNewAdminRevocationRegistry submits propose_new_admin to revocation-registry", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.proposeNewAdminRevocationRegistry(adminKeypair as never, newAdminAddress),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "propose_new_admin",
+      args: [{ address: newAdminAddress }],
+    });
+  });
+
+  it("acceptAdminIdentityOracle submits accept_admin to identity-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.acceptAdminIdentityOracle(newAdminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "accept_admin",
+      args: [{ address: newAdminAddress }],
+    });
+  });
+
+  it("acceptAdminCreditOracle submits accept_admin to credit-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.acceptAdminCreditOracle(newAdminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "accept_admin",
+      args: [{ address: newAdminAddress }],
+    });
+  });
+
+  it("acceptAdminRevocationRegistry submits accept_admin to revocation-registry", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.acceptAdminRevocationRegistry(newAdminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "accept_admin",
+      args: [{ address: newAdminAddress }],
+    });
+  });
+
+  it("isPausedIdentityOracle and isIdentityOraclePaused return the paused state", async () => {
+    mockSimulateTransaction.mockResolvedValue({
+      result: { retval: { value: true } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPausedIdentityOracle()).resolves.toBe(true);
+    await expect(sdk.isIdentityOraclePaused()).resolves.toBe(true);
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "is_paused",
+      args: [],
+    });
+    expect(mockSendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("isPausedCreditOracle and isCreditOraclePaused return the paused state", async () => {
+    mockSimulateTransaction.mockResolvedValue({
+      result: { retval: { value: false } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPausedCreditOracle()).resolves.toBe(false);
+    await expect(sdk.isCreditOraclePaused()).resolves.toBe(false);
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "is_paused",
+      args: [],
+    });
+  });
+
+  it("isPausedRevocationRegistry and isRevocationRegistryPaused return the paused state", async () => {
+    mockSimulateTransaction.mockResolvedValue({
+      result: { retval: { value: true } },
+    });
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(sdk.isPausedRevocationRegistry()).resolves.toBe(true);
+    await expect(sdk.isRevocationRegistryPaused()).resolves.toBe(true);
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "is_paused",
+      args: [],
+    });
+  });
+
+  it("maintainStorageIdentityOracle submits maintain_storage to identity-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.maintainStorageIdentityOracle(adminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.identityOracleId,
+      method: "maintain_storage",
+      args: [],
+    });
+  });
+
+  it("maintainStorageCreditOracle submits maintain_storage to credit-oracle", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.maintainStorageCreditOracle(adminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.creditOracleId,
+      method: "maintain_storage",
+      args: [],
+    });
+  });
+
+  it("maintainStorageRevocationRegistry submits maintain_storage to revocation-registry", async () => {
+    simulateWriteSuccess();
+    const sdk = new StellarDIDCreditSDK(config);
+    await expect(
+      sdk.maintainStorageRevocationRegistry(adminKeypair as never),
+    ).resolves.toBe("mock-tx-hash");
+    expect(mockContractCalls[0]).toMatchObject({
+      contractId: config.revocationRegistryId,
+      method: "maintain_storage",
+      args: [],
+    });
+  });
+});
