@@ -189,7 +189,8 @@ export type SDKErrorCode =
   | "NOT_REGISTERED_ISSUER"
   | "TRANSACTION_FAILED"
   | "TRANSACTION_TIMEOUT"
-  | "COOLDOWN_ACTIVE";
+  | "COOLDOWN_ACTIVE"
+  | "INVALID_ARGUMENT";
 
 // ---------------------------------------------------------------------------
 // Contract error hierarchy
@@ -511,6 +512,23 @@ export function createNetworkConfig(
   };
 }
 
+/**
+ * Create a transaction builder that honors the configured fee and timeout.
+ *
+ * Every transaction built by the SDK goes through this helper so that
+ * `config.baseFee` and `config.timeoutSeconds` apply consistently,
+ * falling back to `BASE_FEE` and 30 seconds when unset.
+ */
+function createTransactionBuilder(
+  config: ProtocolConfig,
+  sourceAccount: Account,
+): TransactionBuilder {
+  return new TransactionBuilder(sourceAccount, {
+    fee: config.baseFee ?? BASE_FEE,
+    networkPassphrase: config.networkPassphrase,
+  }).setTimeout(config.timeoutSeconds ?? 30);
+}
+
 export type GovernanceInteger = number | bigint;
 
 /**
@@ -559,10 +577,7 @@ export class GovernanceClient {
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "register_voter",
@@ -571,7 +586,6 @@ export class GovernanceClient {
           nativeToScVal(weight, { type: "i128" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -581,7 +595,7 @@ export class GovernanceClient {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -592,7 +606,7 @@ export class GovernanceClient {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -624,10 +638,7 @@ export class GovernanceClient {
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "update_voter_weight",
@@ -636,7 +647,6 @@ export class GovernanceClient {
           nativeToScVal(weight, { type: "i128" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -646,7 +656,7 @@ export class GovernanceClient {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -657,7 +667,7 @@ export class GovernanceClient {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -687,10 +697,7 @@ export class GovernanceClient {
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "set_quorum",
@@ -698,7 +705,6 @@ export class GovernanceClient {
           nativeToScVal(quorum, { type: "i128" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -708,7 +714,7 @@ export class GovernanceClient {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -719,7 +725,7 @@ export class GovernanceClient {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -756,7 +762,7 @@ export class GovernanceClient {
     );
 
     if (!result.retval) {
-      throw new Error("createProposal returned no proposal ID");
+      throw new SDKError("TRANSACTION_FAILED", "createProposal returned no proposal ID");
     }
     return BigInt(scValToNative(result.retval) as bigint | number | string);
   }
@@ -865,7 +871,7 @@ export class GovernanceClient {
    */
   async getNextProposalId(): Promise<bigint> {
     if (!this.config.governanceId?.trim()) {
-      throw new Error("governanceId is required to use the governance client");
+      throw new SDKError("INVALID_ARGUMENT", "governanceId is required to use the governance client");
     }
 
     try {
@@ -969,7 +975,7 @@ export class GovernanceClient {
     limit?: number,
   ): Promise<GovernanceProposal[]> {
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 0)) {
-      throw new Error("limit must be a non-negative integer");
+      throw new SDKError("INVALID_ARGUMENT", "limit must be a non-negative integer");
     }
 
     if (limit === 0) {
@@ -1004,19 +1010,15 @@ export class GovernanceClient {
 
   private governanceContract(): Contract {
     if (!this.config.governanceId?.trim()) {
-      throw new Error("governanceId is required to use the governance client");
+      throw new SDKError("INVALID_ARGUMENT", "governanceId is required to use the governance client");
     }
     return new Contract(this.config.governanceId);
   }
 
   private async simulateRead(operation: xdr.Operation): Promise<xdr.ScVal> {
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(operation)
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -1024,11 +1026,11 @@ export class GovernanceClient {
       throwContractError(sim.error, "governance");
     }
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
     const retval = sim.result?.retval;
     if (!retval) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
     return retval;
   }
@@ -1041,12 +1043,8 @@ export class GovernanceClient {
     const publicKey = getPublicKey(keypair);
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(operation)
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -1054,7 +1052,7 @@ export class GovernanceClient {
       throwContractError(sim.error, "governance");
     }
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error(
+      throw new SDKError("TRANSACTION_FAILED",
         `${operationName} simulation returned unexpected response`,
       );
     }
@@ -1064,7 +1062,7 @@ export class GovernanceClient {
     preparedTx.sign(keypair as Keypair);
     const response = await this.server.sendTransaction(preparedTx);
     if (response.status !== "PENDING") {
-      throw new Error(
+      throw new SDKError("TRANSACTION_FAILED",
         `${operationName} transaction submission failed: ${response.errorResult}`,
       );
     }
@@ -1112,7 +1110,7 @@ export class StellarDIDCreditSDK {
    * @param didDocCid - IPFS CID of the DID document (e.g. "Qm...")
    * @param subjectAddress - Optional Stellar G... address of the subject for validation
    * @returns Transaction hash after successful ledger confirmation
-   * @throws Error if subjectAddress is provided and does not match subjectKeypair's public key
+   * @throws SDKError with code `INVALID_ARGUMENT` if subjectAddress is provided and does not match subjectKeypair's public key
    */
   async anchorDID(
     subjectKeypair: KeypairLike,
@@ -1125,7 +1123,7 @@ export class StellarDIDCreditSDK {
         : subjectKeypair.publicKey;
 
     if (subjectAddress && publicKey !== subjectAddress) {
-      throw new Error("subjectKeypair public key does not match subject");
+      throw new SDKError("INVALID_ARGUMENT", "subjectKeypair public key does not match subject");
     }
 
     const server = this.server;
@@ -1135,10 +1133,7 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "anchor_did",
@@ -1146,7 +1141,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(didDocCid),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     // Simulate to ensure the call succeeds
@@ -1157,7 +1151,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     // Apply simulation result and prepare the transaction
@@ -1169,7 +1163,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -1201,7 +1195,7 @@ export class StellarDIDCreditSDK {
     type?: string,
   ): Promise<string> {
     if (vcHash.length !== 32) {
-      throw new Error("vcHash must be exactly 32 bytes");
+      throw new SDKError("INVALID_VC_HASH", "vcHash must be exactly 32 bytes");
     }
 
     const server = this.server;
@@ -1234,12 +1228,8 @@ export class StellarDIDCreditSDK {
           hashScVal,
         );
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(operation)
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     // Simulate to ensure the call succeeds
@@ -1250,7 +1240,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     // Apply simulation result and prepare the transaction
@@ -1262,7 +1252,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -1375,14 +1365,10 @@ export class StellarDIDCreditSDK {
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("compute_score", new Address(subjectAddress).toScVal()),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -1481,14 +1467,10 @@ export class StellarDIDCreditSDK {
     const maxAttempts = (this.config.maxRetries ?? 0) + 1;
 
     while (attempts < maxAttempts) {
-      const tx = new TransactionBuilder(sourceAccount, {
-        fee: this.config.baseFee || BASE_FEE,
-        networkPassphrase: this.config.networkPassphrase,
-      })
+      const tx = createTransactionBuilder(this.config, sourceAccount)
         .addOperation(
           contract.call("get_score", new Address(subjectAddress).toScVal()),
         )
-        .setTimeout(this.config.timeoutSeconds ?? 30)
         .build();
 
       const sim = await server.simulateTransaction(tx);
@@ -1503,7 +1485,7 @@ export class StellarDIDCreditSDK {
       if (SorobanRpc.Api.isSimulationSuccess(sim)) {
         const resultScVal = sim.result?.retval;
         if (!resultScVal) {
-          throw new Error("No return value in simulation result");
+          throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
         }
         return parseScoreRecord(resultScVal);
       }
@@ -1514,7 +1496,7 @@ export class StellarDIDCreditSDK {
       }
     }
 
-    throw new Error("Simulation returned unexpected response");
+    throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
   }
 
   /** Fetch a subject's dispute record for one score input, or null if absent. */
@@ -1524,10 +1506,7 @@ export class StellarDIDCreditSDK {
   ): Promise<DisputeRecord | null> {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "get_dispute",
@@ -1535,7 +1514,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(inputKey, { type: "symbol" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -1543,12 +1521,12 @@ export class StellarDIDCreditSDK {
       throwContractError(sim.error, "credit-oracle");
     }
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const retval = sim.result?.retval;
     if (!retval) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
     const native = scValToNative(retval);
     return native === null || native === undefined
@@ -1560,17 +1538,13 @@ export class StellarDIDCreditSDK {
   async listDisputes(subjectAddress: string): Promise<DisputeRecord[]> {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "list_disputes",
           new Address(subjectAddress).toScVal(),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
@@ -1578,19 +1552,19 @@ export class StellarDIDCreditSDK {
       throwContractError(sim.error, "credit-oracle");
     }
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const retval = sim.result?.retval;
     if (!retval) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
     const native = scValToNative(retval);
     if (native === null || native === undefined) {
       return [];
     }
     if (!Array.isArray(native)) {
-      throw new Error("list_disputes returned an invalid result");
+      throw new SDKError("TRANSACTION_FAILED", "list_disputes returned an invalid result");
     }
     return native.map(parseDisputeRecord);
   }
@@ -1608,17 +1582,13 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "get_did_document",
           new Address(subjectAddress).toScVal(),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -1628,12 +1598,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
@@ -1685,10 +1655,7 @@ export class StellarDIDCreditSDK {
     // Convert vcHash Buffer to ScVal
     const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         registryContract.call(
           "revoke",
@@ -1696,7 +1663,6 @@ export class StellarDIDCreditSDK {
           hashScVal,
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     // Simulate to ensure the call succeeds
@@ -1791,12 +1757,8 @@ export class StellarDIDCreditSDK {
     try {
       const limitContract = new Contract(this.config.revocationRegistryId);
       const limitSource = new Account(this.config.simAccount, "0");
-      const limitTx = new TransactionBuilder(limitSource, {
-        fee: this.config.baseFee ?? BASE_FEE,
-        networkPassphrase: this.config.networkPassphrase,
-      })
+      const limitTx = createTransactionBuilder(this.config, limitSource)
         .addOperation(limitContract.call("get_batch_limit"))
-        .setTimeout(this.config.timeoutSeconds ?? 30)
         .build();
       const limitSim = await this.server.simulateTransaction(limitTx);
       if (
@@ -1869,14 +1831,10 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
 
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("is_deactivated", new Address(subjectAddress).toScVal()),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -1886,12 +1844,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return scValToNative(resultScVal) as boolean;
@@ -1915,17 +1873,13 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "reactivate_identity",
           new Address(publicKey).toScVal(),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -1935,7 +1889,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -1946,7 +1900,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -1973,14 +1927,10 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
 
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("is_verified", new Address(subjectAddress).toScVal()),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -1990,12 +1940,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return scValToNative(resultScVal) as boolean;
@@ -2012,7 +1962,7 @@ export class StellarDIDCreditSDK {
    */
   async verifyVC(subjectAddress: string, vcHash: Buffer): Promise<boolean> {
     if (vcHash.length !== 32) {
-      throw new Error("vcHash must be exactly 32 bytes");
+      throw new SDKError("INVALID_VC_HASH", "vcHash must be exactly 32 bytes");
     }
 
     const server = this.server;
@@ -2021,10 +1971,7 @@ export class StellarDIDCreditSDK {
 
     const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "verify_vc",
@@ -2032,7 +1979,6 @@ export class StellarDIDCreditSDK {
           hashScVal,
         ),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2045,17 +1991,17 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
     if (typeof native !== "boolean") {
-      throw new Error("verify_vc returned a non-boolean result");
+      throw new SDKError("TRANSACTION_FAILED", "verify_vc returned a non-boolean result");
     }
 
     return native;
@@ -2074,17 +2020,13 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "get_active_vc_count",
           new Address(subjectAddress).toScVal(),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2094,17 +2036,17 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const count = scValToNative(resultScVal);
     if (typeof count !== "number" || !Number.isInteger(count) || count < 0) {
-      throw new Error("get_active_vc_count returned an invalid count");
+      throw new SDKError("TRANSACTION_FAILED", "get_active_vc_count returned an invalid count");
     }
 
     return count;
@@ -2112,42 +2054,36 @@ export class StellarDIDCreditSDK {
 
   /** Check whether a credential hash has been revoked. */
   async isRevoked(vcHash: Buffer): Promise<boolean> {
-    if (vcHash.length !== 32) throw new Error("vcHash must be exactly 32 bytes");
+    if (vcHash.length !== 32) throw new SDKError("INVALID_VC_HASH", "vcHash must be exactly 32 bytes");
     const contract = new Contract(this.config.revocationRegistryId);
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    }).addOperation(contract.call("is_revoked", nativeToScVal(new Uint8Array(vcHash), { type: "bytes" })))
-      .setTimeout(this.config.timeoutSeconds ?? 30).build();
+    const tx = createTransactionBuilder(this.config, sourceAccount).addOperation(contract.call("is_revoked", nativeToScVal(new Uint8Array(vcHash), { type: "bytes" })))
+      .build();
     const sim = await this.server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(sim)) throwContractError(sim.error, "revocation-registry");
-    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new Error("Simulation returned unexpected response");
+    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     const result = sim.result?.retval;
-    if (!result) throw new Error("No return value in simulation result");
+    if (!result) throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     const value = scValToNative(result);
-    if (typeof value !== "boolean") throw new Error("is_revoked returned a non-boolean result");
+    if (typeof value !== "boolean") throw new SDKError("TRANSACTION_FAILED", "is_revoked returned a non-boolean result");
     return value;
   }
 
   /** Return the issuer that revoked a credential, or null when it is not revoked. */
   async getRevocationRecord(vcHash: Buffer): Promise<string | null> {
-    if (vcHash.length !== 32) throw new Error("vcHash must be exactly 32 bytes");
+    if (vcHash.length !== 32) throw new SDKError("INVALID_VC_HASH", "vcHash must be exactly 32 bytes");
     const contract = new Contract(this.config.revocationRegistryId);
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    }).addOperation(contract.call("get_revocation_record", nativeToScVal(new Uint8Array(vcHash), { type: "bytes" })))
-      .setTimeout(this.config.timeoutSeconds ?? 30).build();
+    const tx = createTransactionBuilder(this.config, sourceAccount).addOperation(contract.call("get_revocation_record", nativeToScVal(new Uint8Array(vcHash), { type: "bytes" })))
+      .build();
     const sim = await this.server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(sim)) throwContractError(sim.error, "revocation-registry");
-    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new Error("Simulation returned unexpected response");
+    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     const result = sim.result?.retval;
-    if (!result) throw new Error("No return value in simulation result");
+    if (!result) throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     const value = scValToNative(result);
     if (value === null || value === undefined) return null;
-    if (typeof value !== "string") throw new Error("get_revocation_record returned an invalid issuer");
+    if (typeof value !== "string") throw new SDKError("TRANSACTION_FAILED", "get_revocation_record returned an invalid issuer");
     return value;
   }
 
@@ -2155,18 +2091,15 @@ export class StellarDIDCreditSDK {
   async getRevocationCount(issuer: string): Promise<number> {
     const contract = new Contract(this.config.revocationRegistryId);
     const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    }).addOperation(contract.call("get_revocation_count", new Address(issuer).toScVal()))
-      .setTimeout(this.config.timeoutSeconds ?? 30).build();
+    const tx = createTransactionBuilder(this.config, sourceAccount).addOperation(contract.call("get_revocation_count", new Address(issuer).toScVal()))
+      .build();
     const sim = await this.server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(sim)) throwContractError(sim.error, "revocation-registry");
-    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new Error("Simulation returned unexpected response");
+    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     const result = sim.result?.retval;
-    if (!result) throw new Error("No return value in simulation result");
+    if (!result) throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     const count = scValToNative(result);
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) throw new Error("get_revocation_count returned an invalid count");
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) throw new SDKError("TRANSACTION_FAILED", "get_revocation_count returned an invalid count");
     return count;
   }
 
@@ -2185,14 +2118,10 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("get_vc_details", new Address(subjectAddress).toScVal()),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2202,12 +2131,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return parseVCRecordList(resultScVal);
@@ -2244,10 +2173,7 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.revocationRegistryId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "list_revoked_for_issuer",
@@ -2256,7 +2182,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(limit, { type: "u32" }),
         ),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2266,17 +2191,17 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
     if (!Array.isArray(native)) {
-      throw new Error("list_revoked_for_issuer returned an invalid result");
+      throw new SDKError("TRANSACTION_FAILED", "list_revoked_for_issuer returned an invalid result");
     }
     return native.map((hash) => Buffer.from(hash as Uint8Array));
   }
@@ -2296,7 +2221,7 @@ export class StellarDIDCreditSDK {
     vcHash: Buffer,
   ): Promise<string> {
     if (vcHash.length !== 32) {
-      throw new Error("vcHash must be exactly 32 bytes");
+      throw new SDKError("INVALID_VC_HASH", "vcHash must be exactly 32 bytes");
     }
 
     const server = this.server;
@@ -2305,10 +2230,7 @@ export class StellarDIDCreditSDK {
 
     const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "get_vc_credential_type",
@@ -2316,7 +2238,6 @@ export class StellarDIDCreditSDK {
           hashScVal,
         ),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2326,12 +2247,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return String(scValToNative(resultScVal));
@@ -2349,14 +2270,10 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("get_tx_stats", new Address(subjectAddress).toScVal()),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2365,12 +2282,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
@@ -2399,14 +2316,10 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("get_repayment_record", new Address(subjectAddress).toScVal()),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2415,12 +2328,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
@@ -2450,12 +2363,8 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(contract.call("get_recency_decay"))
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2465,12 +2374,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return parseRecencyDecayConfig(resultScVal);
@@ -2480,17 +2389,13 @@ export class StellarDIDCreditSDK {
   async getComputeCooldownLedgers(): Promise<number> {
     const server = this.server;
     const contract = new Contract(this.config.creditOracleId);
-    const tx = new TransactionBuilder(new Account(this.config.simAccount, "0"), {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, new Account(this.config.simAccount, "0"))
       .addOperation(contract.call("get_compute_cooldown_ledgers"))
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
     const sim = await server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(sim)) throwContractError(sim.error, "credit-oracle");
     if (!SorobanRpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
     return Number(scValToNative(sim.result.retval));
   }
@@ -2501,19 +2406,15 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const publicKey = getPublicKey(adminKeypair);
     const accountData = await server.getAccount(publicKey);
-    const tx = new TransactionBuilder(new Account(publicKey, accountData.sequenceNumber()), {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, new Account(publicKey, accountData.sequenceNumber()))
       .addOperation(contract.call("set_compute_cooldown_ledgers", new Address(publicKey).toScVal(), nativeToScVal(ledgers, { type: "u32" })))
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
     const sim = await server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(sim)) throwContractError(sim.error, "credit-oracle");
-    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new Error("Simulation returned unexpected response");
+    if (!SorobanRpc.Api.isSimulationSuccess(sim)) throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
     preparedTx.sign(adminKeypair as Keypair);
-    const txHash = await sendTransactionWithRetry(server, preparedTx, this.config.maxRetries, (response) => new Error(`Transaction submission failed: ${response.errorResult}`));
+    const txHash = await sendTransactionWithRetry(server, preparedTx, this.config.maxRetries, (response) => new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`));
     await waitForTransactionConfirmation(server, txHash, "setComputeCooldownLedgers", getConfirmationTimeoutMs(this.config), getTransactionPollIntervalMs(this.config));
     return txHash;
   }
@@ -2538,10 +2439,7 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "set_recency_decay",
@@ -2551,7 +2449,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(config.minRecencyBps, { type: "u32" })
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2561,7 +2458,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -2572,7 +2469,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -2597,17 +2494,13 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "get_credential_type_weight",
           nativeToScVal(credentialType),
         ),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2617,12 +2510,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return Number(scValToNative(resultScVal));
@@ -2649,10 +2542,7 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "set_credential_type_weight",
@@ -2661,7 +2551,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(weightBps, { type: "u32" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2671,7 +2560,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -2682,7 +2571,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -2729,12 +2618,8 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(contract.call("get_scoring_weights"))
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2744,12 +2629,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return parseScoringWeights(resultScVal);
@@ -2767,12 +2652,8 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(contract.call("get_pending_weights"))
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2782,12 +2663,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
@@ -2795,7 +2676,7 @@ export class StellarDIDCreditSDK {
       return null;
     }
     if (typeof native !== "object") {
-      throw new Error("get_pending_weights returned an invalid result");
+      throw new SDKError("TRANSACTION_FAILED", "get_pending_weights returned an invalid result");
     }
 
     const raw = native as Record<string, unknown>;
@@ -2805,7 +2686,7 @@ export class StellarDIDCreditSDK {
       rawWeights === undefined ||
       typeof rawWeights !== "object"
     ) {
-      throw new Error("get_pending_weights returned invalid weights");
+      throw new SDKError("TRANSACTION_FAILED", "get_pending_weights returned invalid weights");
     }
     const weights = rawWeights as Record<string, unknown>;
 
@@ -2831,12 +2712,8 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(contract.call("get_protocol_stats"))
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2846,12 +2723,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return parseIdentityProtocolStats(resultScVal);
@@ -2869,12 +2746,8 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.creditOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(contract.call("get_protocol_stats"))
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2884,12 +2757,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return parseCreditProtocolStats(resultScVal);
@@ -2906,14 +2779,10 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call("get_issuer_tier", new Address(issuer).toScVal()),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2923,12 +2792,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return Number(scValToNative(resultScVal));
@@ -2953,10 +2822,7 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "set_issuer_tier",
@@ -2965,7 +2831,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(weightBps, { type: "u32" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -2975,7 +2840,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -2986,7 +2851,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -3035,12 +2900,8 @@ export class StellarDIDCreditSDK {
     const contract = new Contract(this.config.identityOracleId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(contract.call("list_issuers"))
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -3050,12 +2911,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     const native = scValToNative(resultScVal);
@@ -3089,17 +2950,14 @@ export class StellarDIDCreditSDK {
     includeInactive = false,
   ): Promise<GovernanceProposal[]> {
     if (!this.config.governanceId) {
-      throw new Error("governanceId is not configured in ProtocolConfig");
+      throw new SDKError("INVALID_ARGUMENT", "governanceId is not configured in ProtocolConfig");
     }
 
     const server = this.server;
     const contract = new Contract(this.config.governanceId);
     const sourceAccount = new Account(this.config.simAccount, "0");
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "list_proposals",
@@ -3108,7 +2966,6 @@ export class StellarDIDCreditSDK {
           nativeToScVal(includeInactive, { type: "bool" }),
         ),
       )
-      .setTimeout(30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -3118,12 +2975,12 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const resultScVal = sim.result?.retval;
     if (!resultScVal) {
-      throw new Error("No return value in simulation result");
+      throw new SDKError("TRANSACTION_FAILED", "No return value in simulation result");
     }
 
     return parseGovernanceProposalList(resultScVal);
@@ -3140,7 +2997,7 @@ export class StellarDIDCreditSDK {
   ): Promise<Uint8Array> {
     const scoreRecord = await this.getScore(subjectAddress);
     if (!scoreRecord) {
-      throw new Error("Score not computed");
+      throw new SDKError("TRANSACTION_FAILED", "Score not computed");
     }
 
     const txStats = await this.getTxStats(subjectAddress) || { volume30d: 0n, txCount30d: 0, avgCounterparties: 0 };
@@ -3251,10 +3108,7 @@ export class StellarDIDCreditSDK {
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         contract.call(
           "verify_and_consume",
@@ -3274,17 +3128,16 @@ export class StellarDIDCreditSDK {
           nativeToScVal(Buffer.from(nonce), { type: "bytes" }),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await this.server.simulateTransaction(tx);
 
     if (SorobanRpc.Api.isSimulationError(sim)) {
-      throw new Error(`Simulation failed: ${sim.error}`);
+      throw new SDKError("TRANSACTION_FAILED", `Simulation failed: ${sim.error}`);
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -3294,7 +3147,7 @@ export class StellarDIDCreditSDK {
       this.server,
       preparedTx,
       this.config.maxRetries,
-      (submissionResponse) => new Error(`Submission failed: ${submissionResponse.errorResult}`),
+      (submissionResponse) => new SDKError("TRANSACTION_FAILED", `Submission failed: ${submissionResponse.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -3447,10 +3300,7 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(
         registryContract.call(
           "batch_revoke",
@@ -3462,7 +3312,6 @@ export class StellarDIDCreditSDK {
           ),
         ),
       )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -3520,10 +3369,7 @@ export class StellarDIDCreditSDK {
 
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
-    const txBuilder = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    });
+    const txBuilder = createTransactionBuilder(this.config, sourceAccount);
 
     for (const entry of entries) {
       const operation = entry.type
@@ -3544,7 +3390,6 @@ export class StellarDIDCreditSDK {
     }
 
     const tx = txBuilder
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
     const sim = await server.simulateTransaction(tx);
 
@@ -3596,7 +3441,7 @@ export class StellarDIDCreditSDK {
     const eventNames = typeof eventName === "string" ? [eventName] : eventName;
     const pollIntervalMs = this.config.pollIntervalMs ?? 1000;
     if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
-      throw new Error("pollIntervalMs must be a positive number");
+      throw new SDKError("INVALID_ARGUMENT", "pollIntervalMs must be a positive number");
     }
 
     let active = true;
@@ -3683,12 +3528,8 @@ export class StellarDIDCreditSDK {
     const accountData = await server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee ?? BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
+    const tx = createTransactionBuilder(this.config, sourceAccount)
       .addOperation(operation)
-      .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
     const sim = await server.simulateTransaction(tx);
@@ -3698,7 +3539,7 @@ export class StellarDIDCreditSDK {
     }
 
     if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+      throw new SDKError("TRANSACTION_FAILED", "Simulation returned unexpected response");
     }
 
     const preparedTx = SorobanRpc.assembleTransaction(tx, sim).build();
@@ -3709,7 +3550,7 @@ export class StellarDIDCreditSDK {
       preparedTx,
       this.config.maxRetries,
       (response) =>
-        new Error(`Transaction submission failed: ${response.errorResult}`),
+        new SDKError("TRANSACTION_FAILED", `Transaction submission failed: ${response.errorResult}`),
     );
 
     await waitForTransactionConfirmation(
@@ -3859,14 +3700,14 @@ export class StellarDIDCreditSDK {
    * @param adminKeypair - Stellar keypair (or object with publicKey) of the contract admin
    * @param newWasmHash - SHA-256 hash of the new WASM bytecode (must be a 32-byte Buffer)
    * @returns Transaction hash after successful ledger confirmation
-   * @throws Error if newWasmHash is not a 32-byte Buffer
+   * @throws SDKError with code `INVALID_ARGUMENT` if newWasmHash is not a 32-byte Buffer
    */
   async upgradeIdentityOracle(
     adminKeypair: KeypairLike,
     newWasmHash: Buffer,
   ): Promise<string> {
     if (!Buffer.isBuffer(newWasmHash) || newWasmHash.length !== 32) {
-      throw new Error("newWasmHash must be a 32-byte Buffer");
+      throw new SDKError("INVALID_ARGUMENT", "newWasmHash must be a 32-byte Buffer");
     }
     const contract = new Contract(this.config.identityOracleId);
     const hashScVal = nativeToScVal(new Uint8Array(newWasmHash), {
@@ -3894,14 +3735,14 @@ export class StellarDIDCreditSDK {
    * @param adminKeypair - Stellar keypair (or object with publicKey) of the contract admin
    * @param newWasmHash - SHA-256 hash of the new WASM bytecode (must be a 32-byte Buffer)
    * @returns Transaction hash after successful ledger confirmation
-   * @throws Error if newWasmHash is not a 32-byte Buffer
+   * @throws SDKError with code `INVALID_ARGUMENT` if newWasmHash is not a 32-byte Buffer
    */
   async upgradeRevocationRegistry(
     adminKeypair: KeypairLike,
     newWasmHash: Buffer,
   ): Promise<string> {
     if (!Buffer.isBuffer(newWasmHash) || newWasmHash.length !== 32) {
-      throw new Error("newWasmHash must be a 32-byte Buffer");
+      throw new SDKError("INVALID_ARGUMENT", "newWasmHash must be a 32-byte Buffer");
     }
     const contract = new Contract(this.config.revocationRegistryId);
     const hashScVal = nativeToScVal(new Uint8Array(newWasmHash), {
@@ -3929,14 +3770,14 @@ export class StellarDIDCreditSDK {
    * @param adminKeypair - Stellar keypair (or object with publicKey) of the contract admin
    * @param newWasmHash - SHA-256 hash of the new WASM bytecode (must be a 32-byte Buffer)
    * @returns Transaction hash after successful ledger confirmation
-   * @throws Error if newWasmHash is not a 32-byte Buffer
+   * @throws SDKError with code `INVALID_ARGUMENT` if newWasmHash is not a 32-byte Buffer
    */
   async upgradeCreditOracle(
     adminKeypair: KeypairLike,
     newWasmHash: Buffer,
   ): Promise<string> {
     if (!Buffer.isBuffer(newWasmHash) || newWasmHash.length !== 32) {
-      throw new Error("newWasmHash must be a 32-byte Buffer");
+      throw new SDKError("INVALID_ARGUMENT", "newWasmHash must be a 32-byte Buffer");
     }
     const publicKey = getPublicKey(adminKeypair);
     const contract = new Contract(this.config.creditOracleId);
@@ -3974,7 +3815,7 @@ function toUnsignedBigInt(value: GovernanceInteger): bigint {
   assertSafeInteger(value);
   const result = BigInt(value);
   if (result < 0n) {
-    throw new Error("integer values must be non-negative");
+    throw new SDKError("INVALID_ARGUMENT", "integer values must be non-negative");
   }
   return result;
 }
@@ -3983,14 +3824,14 @@ function toPositiveBigInt(value: GovernanceInteger): bigint {
   assertSafeInteger(value);
   const result = BigInt(value);
   if (result <= 0n) {
-    throw new Error("voteWeight must be positive");
+    throw new SDKError("INVALID_ARGUMENT", "voteWeight must be positive");
   }
   return result;
 }
 
 function assertSafeInteger(value: GovernanceInteger): void {
   if (typeof value === "number" && !Number.isSafeInteger(value)) {
-    throw new Error("number values must be safe integers; use bigint instead");
+    throw new SDKError("INVALID_ARGUMENT", "number values must be safe integers; use bigint instead");
   }
 }
 
@@ -4033,7 +3874,7 @@ export function parseScoreRecord(scVal: xdr.ScVal): ScoreRecord | null {
   ];
   for (const field of requiredFields) {
     if (!(field in raw)) {
-      throw new Error(
+      throw new SDKError("TRANSACTION_FAILED",
         `parseScoreRecord: missing field '${field}' in ScoreRecord`,
       );
     }
@@ -4054,7 +3895,7 @@ export function parseScoreRecord(scVal: xdr.ScVal): ScoreRecord | null {
 function parseScoringWeights(scVal: xdr.ScVal): ScoringWeights {
   const native = scValToNative(scVal);
   if (native === null || native === undefined || typeof native !== "object") {
-    throw new Error("get_scoring_weights returned an invalid result");
+    throw new SDKError("TRANSACTION_FAILED", "get_scoring_weights returned an invalid result");
   }
 
   const raw = native as Record<string, unknown>;
@@ -4068,7 +3909,7 @@ function parseScoringWeights(scVal: xdr.ScVal): ScoringWeights {
 function parseRecencyDecayConfig(scVal: xdr.ScVal): RecencyDecayConfig {
   const native = scValToNative(scVal);
   if (native === null || native === undefined || typeof native !== "object") {
-    throw new Error("get_recency_decay returned an invalid result");
+    throw new SDKError("TRANSACTION_FAILED", "get_recency_decay returned an invalid result");
   }
 
   const raw = native as Record<string, unknown>;
@@ -4082,7 +3923,7 @@ function parseRecencyDecayConfig(scVal: xdr.ScVal): RecencyDecayConfig {
 function parseIdentityProtocolStats(scVal: xdr.ScVal): IdentityProtocolStats {
   const native = scValToNative(scVal);
   if (native === null || native === undefined || typeof native !== "object") {
-    throw new Error("get_protocol_stats returned an invalid result");
+    throw new SDKError("TRANSACTION_FAILED", "get_protocol_stats returned an invalid result");
   }
 
   const raw = native as Record<string, unknown>;
@@ -4096,7 +3937,7 @@ function parseIdentityProtocolStats(scVal: xdr.ScVal): IdentityProtocolStats {
 function parseCreditProtocolStats(scVal: xdr.ScVal): CreditProtocolStats {
   const native = scValToNative(scVal);
   if (native === null || native === undefined || typeof native !== "object") {
-    throw new Error("get_protocol_stats returned an invalid result");
+    throw new SDKError("TRANSACTION_FAILED", "get_protocol_stats returned an invalid result");
   }
 
   const raw = native as Record<string, unknown>;
@@ -4110,13 +3951,13 @@ function parseCreditProtocolStats(scVal: xdr.ScVal): CreditProtocolStats {
 
 function parseGovernanceProposal(native: unknown): GovernanceProposal {
   if (typeof native !== "object" || native === null) {
-    throw new Error("get_proposal returned an invalid result");
+    throw new SDKError("TRANSACTION_FAILED", "get_proposal returned an invalid result");
   }
 
   const raw = native as Record<string, unknown>;
   const weights = raw["proposed_weights"];
   if (typeof weights !== "object" || weights === null) {
-    throw new Error("get_proposal returned invalid proposed weights");
+    throw new SDKError("TRANSACTION_FAILED", "get_proposal returned invalid proposed weights");
   }
 
   const rawWeights = weights as Record<string, unknown>;
@@ -4165,7 +4006,7 @@ function parseVCRecordList(scVal: xdr.ScVal): VCRecord[] {
 
 function parseDisputeRecord(native: unknown): DisputeRecord {
   if (typeof native !== "object" || native === null) {
-    throw new Error("Dispute query returned an invalid record");
+    throw new SDKError("TRANSACTION_FAILED", "Dispute query returned an invalid record");
   }
   const raw = native as Record<string, unknown>;
   let status: DisputeStatus;
@@ -4267,7 +4108,7 @@ function parseEventTuple(
 ): unknown[] {
   const native = scValToNative(scVal);
   if (!Array.isArray(native) || native.length !== expectedLength) {
-    throw new Error(
+    throw new SDKError("TRANSACTION_FAILED",
       `${eventName} event data must be a tuple with ${expectedLength} values`,
     );
   }
@@ -4302,7 +4143,7 @@ function toBuffer(value: unknown): Buffer {
   if (value instanceof Uint8Array) {
     return Buffer.from(value);
   }
-  throw new Error("event data contains an invalid byte value");
+  throw new SDKError("TRANSACTION_FAILED", "event data contains an invalid byte value");
 }
 
 async function waitForTransactionConfirmation(
@@ -4367,7 +4208,7 @@ async function waitForTransactionConfirmation(
         await sleep(Math.min(pollDelayMs, deadline - Date.now()));
         break;
       default:
-        throw new Error(
+        throw new SDKError("TRANSACTION_FAILED",
           `Unexpected transaction status for ${txHash}: ${String(result.status)}`,
         );
     }

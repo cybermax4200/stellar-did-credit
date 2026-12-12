@@ -3557,6 +3557,141 @@ describe("StellarDIDCreditSDK", () => {
 
       expect(capturedFee).toBe("500");
     });
+
+    it("honors custom baseFee and timeoutSeconds in issueVC", async () => {
+      const { TransactionBuilder } = jest.requireMock("@stellar/stellar-sdk");
+      let capturedFee: string | undefined;
+      const setTimeoutSpy = jest.fn().mockReturnThis();
+      TransactionBuilder.mockImplementationOnce(
+        (_account: unknown, opts: { fee: string }) => {
+          capturedFee = opts.fee;
+          return {
+            addOperation: jest.fn().mockReturnThis(),
+            setTimeout: setTimeoutSpy,
+            build: jest.fn().mockReturnValue({ operations: [] }),
+          };
+        },
+      );
+
+      const sdk = new StellarDIDCreditSDK({
+        ...mockConfig,
+        baseFee: "777",
+        timeoutSeconds: 45,
+      });
+      await sdk.issueVC(issuerKeypair, subjectAddress, Buffer.alloc(32));
+
+      expect(capturedFee).toBe("777");
+      expect(setTimeoutSpy).toHaveBeenCalledWith(45);
+    });
+
+    it("honors custom baseFee and timeoutSeconds in getCredentialType", async () => {
+      mockSimulateTransaction.mockResolvedValue({
+        result: { retval: { value: "kyc" } },
+      });
+
+      const { TransactionBuilder } = jest.requireMock("@stellar/stellar-sdk");
+      let capturedFee: string | undefined;
+      const setTimeoutSpy = jest.fn().mockReturnThis();
+      TransactionBuilder.mockImplementationOnce(
+        (_account: unknown, opts: { fee: string }) => {
+          capturedFee = opts.fee;
+          return {
+            addOperation: jest.fn().mockReturnThis(),
+            setTimeout: setTimeoutSpy,
+            build: jest.fn().mockReturnValue({ operations: [] }),
+          };
+        },
+      );
+
+      const sdk = new StellarDIDCreditSDK({
+        ...mockConfig,
+        baseFee: "888",
+        timeoutSeconds: 90,
+      });
+      await expect(
+        sdk.getCredentialType(subjectAddress, Buffer.alloc(32)),
+      ).resolves.toBe("kyc");
+
+      expect(capturedFee).toBe("888");
+      expect(setTimeoutSpy).toHaveBeenCalledWith(90);
+    });
+
+    it("honors custom baseFee and timeoutSeconds in listRevokedByIssuer", async () => {
+      mockSimulateTransaction.mockResolvedValue({
+        result: { retval: { value: [] } },
+      });
+
+      const { TransactionBuilder } = jest.requireMock("@stellar/stellar-sdk");
+      let capturedFee: string | undefined;
+      const setTimeoutSpy = jest.fn().mockReturnThis();
+      TransactionBuilder.mockImplementationOnce(
+        (_account: unknown, opts: { fee: string }) => {
+          capturedFee = opts.fee;
+          return {
+            addOperation: jest.fn().mockReturnThis(),
+            setTimeout: setTimeoutSpy,
+            build: jest.fn().mockReturnValue({ operations: [] }),
+          };
+        },
+      );
+
+      const sdk = new StellarDIDCreditSDK({
+        ...mockConfig,
+        baseFee: "999",
+        timeoutSeconds: 15,
+      });
+      await expect(sdk.listRevokedByIssuer(subjectAddress)).resolves.toEqual(
+        [],
+      );
+
+      expect(capturedFee).toBe("999");
+      expect(setTimeoutSpy).toHaveBeenCalledWith(15);
+    });
+
+    it("throws typed SDKError INVALID_VC_HASH for non-32-byte vcHash", async () => {
+      const sdk = new StellarDIDCreditSDK(mockConfig);
+      const invalidHash = Buffer.alloc(31);
+      const expected = {
+        name: "SDKError",
+        code: "INVALID_VC_HASH",
+        message: "vcHash must be exactly 32 bytes",
+      };
+
+      await expect(
+        sdk.issueVC(issuerKeypair, subjectAddress, invalidHash),
+      ).rejects.toMatchObject(expected);
+      await expect(sdk.verifyVC(subjectAddress, invalidHash)).rejects.toMatchObject(
+        expected,
+      );
+      await expect(
+        sdk.getCredentialType(subjectAddress, invalidHash),
+      ).rejects.toMatchObject(expected);
+      await expect(sdk.isRevoked(invalidHash)).rejects.toMatchObject(expected);
+      await expect(sdk.getRevocationRecord(invalidHash)).rejects.toMatchObject(
+        expected,
+      );
+      await expect(
+        sdk.issueVC(issuerKeypair, subjectAddress, invalidHash),
+      ).rejects.toThrow(SDKError);
+      expect(mockSimulateTransaction).not.toHaveBeenCalled();
+    });
+
+    it("throws typed SDKError INVALID_ARGUMENT for invalid arguments", async () => {
+      const sdk = new StellarDIDCreditSDK(mockConfig);
+
+      await expect(sdk.governance.listProposals(1n, -1)).rejects.toMatchObject({
+        name: "SDKError",
+        code: "INVALID_ARGUMENT",
+        message: "limit must be a non-negative integer",
+      });
+      await expect(
+        sdk.upgradeIdentityOracle(issuerKeypair as never, Buffer.alloc(31)),
+      ).rejects.toMatchObject({
+        name: "SDKError",
+        code: "INVALID_ARGUMENT",
+        message: "newWasmHash must be a 32-byte Buffer",
+      });
+    });
   });
 });
 
