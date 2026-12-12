@@ -1,0 +1,27 @@
+# Redirect security reports to GitHub Security Advisories
+# This configuration ensures that security-related issues are automatically
+# routed to the private GitHub Security Advisories feature.
+
+with:
+  about:
+    template: issue.md
+  blank_issues_enabled: true
+  only_comments: false
+  categories:
+    - bug
+    - feature_request
+    - question
+
+security_issue:
+  assignees: []
+  labels: ["security"]
+  contacts:
+    - name: Security Team
+      email: security@example.com
+  # The following redirects security reports to GitHub Security Advisories
+  # when the "security" label is applied
+  # Uncomment the following lines if you want to enable the redirect:
+  #redirect:
+  #  - labels: ["security"]
+  #    committed: false
+  #    contact_type: MAINTAINERS

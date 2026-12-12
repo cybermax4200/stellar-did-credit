@@ -1,0 +1,40 @@
+name: Feature Request
+about: Request a new feature or enhancement
+title: "[Feature Request] "
+labels: ["feature-request"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of the requested feature.
+      placeholder: Tell us what feature you'd like to see...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of the SDK should this affect?
+      placeholder: "e.g. identity-oracle"
+      choices:
+        - identity-oracle
+        - credit-oracle
+        - revocation-registry
+        - sdk
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: Why is this feature needed?
+      placeholder: Explain the use case...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Current version of the SDK
+      placeholder: "e.g. 0.1.0"

@@ -1,0 +1,59 @@
+name: Bug Report
+about: Report a bug with @stellar-did-credit/sdk
+title: "[Bug Report] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of what the bug is.
+      placeholder: Tell us what is wrong...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of the SDK is affected?
+      placeholder: "e.g. identity-oracle"
+      choices:
+        - identity-oracle
+        - credit-oracle
+        - revocation-registry
+        - sdk
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Version of the SDK where the bug was encountered
+      placeholder: "e.g. 0.1.0"
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Steps to reproduce the behavior
+      placeholder: |
+        1. Step 1
+        2. Step 2
+        3. Step 3
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected Behavior
+      description: What should happen?
+      placeholder: Tell us what you expected...
+    validations:
+      required: true
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual Behavior
+      description: What actually happens?
+      placeholder: Tell us what happens...
+    validations:
+      required: true
