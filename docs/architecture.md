@@ -1,6 +1,6 @@
 # Architecture Overview
 
-stellar-did-credit is a three-contract protocol on Stellar/Soroban that lets any wallet address build a verifiable, portable credit identity. An off-chain TypeScript SDK wraps the contracts for application developers. The contracts are fully independent — each can be upgraded or replaced without breaking the others — and communicate only through explicit cross-contract calls or off-chain coordination via the feeder role.
+stellar-did-credit is a five-contract protocol on Stellar/Soroban that lets any wallet address build a verifiable, portable credit identity. The five contracts are `identity-oracle`, `credit-oracle`, `revocation-registry`, `governance`, and `score-range-verifier`. Off-chain packages support them: the TypeScript SDK (`packages/sdk`) and CLI (`packages/cli`) wrap the contracts for application developers and operators, the reference feeder (`packages/feeder`) submits credit-scoring inputs as the trusted feeder role, and the zero-knowledge proof layer is split between the Groth16 circuit crate (`zk/circuit`) and its WASM prover package (`packages/zk-wasm`). The contracts are fully independent - each can be upgraded or replaced without breaking the others - and communicate only through explicit cross-contract calls or off-chain coordination via the feeder role.
 
 ---
 
@@ -9,13 +9,19 @@ stellar-did-credit is a three-contract protocol on Stellar/Soroban that lets any
 ```mermaid
 graph TD
     CON_APP[Application / Lender UI]
-    CON_SDK[TypeScript SDK]
+    CON_SDK[TypeScript SDK\npackages/sdk]
+    CON_CLI[CLI\npackages/cli]
 
-    SC_ID[identity-oracle\nCATORJPJ...]
-    SC_CR[credit-oracle\nCBMMX6GJ...]
-    SC_RV[revocation-registry\nCDNQLXKK...]
+    SC_ID[identity-oracle]
+    SC_CR[credit-oracle]
+    SC_RV[revocation-registry]
+    SC_GOV[governance]
+    SC_SRV[score-range-verifier]
 
-    OFF_FEEDER[Trusted Feeder\noff-chain indexer]
+    ZK_CIRCUIT[zk/circuit\nGroth16 circuit]
+    ZK_WASM[zk-wasm prover\npackages/zk-wasm]
+
+    OFF_FEEDER[Trusted Feeder\npackages/feeder]
     OFF_ISSUER[Credential Issuer]
     OFF_SUBJECT[Subject / Wallet]
 
@@ -32,6 +38,13 @@ graph TD
 
     CON_SDK     -->|getScore\nisVerified\nanchorDID\nissueVC| SC_ID
     CON_SDK     -->|getScore| SC_CR
+    CON_SDK     -->|governance helpers| SC_GOV
+    CON_CLI     -->|identity / credit commands| SC_ID
+    CON_CLI     -->|score / weights commands| SC_CR
+    CON_CLI     -->|governance commands| SC_GOV
+    SC_GOV      -->|propose_weights / apply_weights| SC_CR
+    ZK_CIRCUIT  -->|circuit logic used by prover| ZK_WASM
+    ZK_WASM     -.->|verify_score_range / verify_score_tier| SC_SRV
     CON_APP     --> CON_SDK
 ```
 
@@ -73,9 +86,7 @@ The protocol admin must register each trusted issuer before that address can cal
 | `DIDDocument(Address)`   | `String`        | Persistent — IPFS CID of the subject's DID document    |
 | `VCAnchors(Address)`     | `Vec<VCRecord>` | Persistent — list of VC anchor records for a subject   |
 | `ActiveVCCount(Address)` | `u32`           | Persistent — cached count of active VC anchors for the subject |
-
-| `VCAnchors(Address)`     | `Vec<VCRecord>` | Persistent — list of VC anchor records for a subject   || `VCAnchors(Address)`     | `Vec<VCRecord>` | Persistent — list of VC anchor records for a subject   |
-| `RevocationRegistryId`   | `Address`       | Instance storage � linked revocation-registry contract address (optional, set via `set_revocation_registry`) |
+| `RevocationRegistryId`   | `Address`       | Instance storage - linked revocation-registry contract address (optional, set via `set_revocation_registry`) |
 
 ---
 
@@ -96,7 +107,8 @@ Computes and stores a credit score (300–850) for any subject address. It relie
 | `compute_score(subject)`                             | anyone   | Runs the scoring formula and persists the result and bounded history |
 | `get_score(subject)`                                 | anyone   | Returns the last computed ScoreRecord              |
 | `get_score_history(subject)`                         | anyone   | Returns up to six score snapshots, oldest first     |
-| `update_weights(weights)`                            | admin    | Changes scoring weights (must sum to 100)          |
+| `propose_weights(weights)`                           | admin    | Queues new scoring weights behind the 24-hour timelock (must sum to 100) |
+| `apply_weights()`                                    | anyone   | Applies pending weights after the timelock expires |
 | `flag_score_input(subject, input_key, reason)`       | subject  | Files a dispute against a specific score input     |
 | `resolve_dispute(subject, input_key, accepted)`      | admin    | Accepts or rejects a pending dispute               |
 | `get_dispute(subject, input_key)`                    | anyone   | Returns a dispute record or None                   |
@@ -131,7 +143,6 @@ A minimal, standalone registry that maps VC hashes to their revocation status. I
 | `revoke_with_reason(issuer, subject, vc_hash, reason)` | issuer | Records a standard revocation reason code (`0`–`4`) and emits it in the `Revoked` event |
 | `get_revocation_reason(vc_hash)` | anyone | Returns the recorded reason code (`0` for legacy revoked entries), or `None` if the VC is not revoked |
 | `batch_revoke(issuer, vc_hashes)` | issuer   | Revokes multiple VC hashes in one transaction (issuer authority enforced per `vc_hash`) |
-
 | `is_revoked(vc_hash)`             | anyone   | Returns true if the hash has been revoked     |
 
 **Storage layout**
@@ -144,12 +155,65 @@ A minimal, standalone registry that maps VC hashes to their revocation status. I
 | `IssuerOfVC(BytesN<32>)` | `Address` | Persistent — which issuer performed the latest revoke call for this hash |
 | `RevocationReason(BytesN<32>)` | `u32` | Persistent — standard reason code for the revocation (`0` Unspecified through `4` Cessation of Operation) |
 
+---
+
+### governance
+
+On-chain proposal creation, weighted voting, and multi-step execution for updating `credit-oracle` scoring weights. Voting power is assigned by the governance admin (`register_voter`), not token-weighted. A passing proposal does not change weights immediately: `execute` queues the new weights in `credit-oracle` via `propose_weights`, and `apply_weights` finalizes them only after the credit-oracle timelock expires. See the [Governance Contract](governance.md) reference for the full double-timelock model.
+
+**Key functions**
+
+| Function | Caller | Description |
+| -------- | ------ | ----------- |
+| `initialize(admin, credit_oracle, quorum_required)` | deployer | Sets admin, credit-oracle address, and default quorum |
+| `accept_oracle_admin()` | admin | Accepts the credit-oracle admin role via the two-step transfer (see Admin Transfer below) |
+| `create_proposal(proposer, weights, voting_period_ledgers, execution_delay_ledgers, metadata_cid)` | proposer | Creates a weight-update proposal and returns its proposal ID |
+| `vote(voter, proposal_id, vote_for, vote_weight)` | voter | Casts a weighted vote on an open proposal |
+| `execute(proposal_id)` | anyone | After voting and execution delay, queues weights in credit-oracle via `propose_weights` |
+| `apply_weights()` | anyone | Applies queued weights in credit-oracle after its timelock expires |
+| `register_voter(admin, voter, weight)` | admin | Registers a voter with an admin-assigned weight |
+| `update_voter_weight(admin, voter, weight)` | admin | Updates a voter weight; weight `0` deregisters the voter |
+| `set_quorum(admin, quorum_required)` | admin | Sets the default quorum for future proposals |
+| `get_proposal(proposal_id)` | anyone | Returns a proposal by ID, or `None` |
+| `get_voter_weight(voter)` | anyone | Returns a voter's registered weight, or `None` |
+| `cancel_proposal(canceller, proposal_id)` | proposer / admin | Cancels a proposal, blocking further voting and execution |
+
+---
+
+### score-range-verifier
+
+On-chain Groth16 verifier (BLS12-381) for zero-knowledge proofs that a committed credit score falls within a specified range or tier band, without revealing the exact score. It verifies proofs produced by `zk/circuit` (via the `packages/zk-wasm` prover) against public inputs bound to the subject and the source `credit-oracle`. The `verify_and_consume` / `verify_tier_and_consume` variants record a replay-protection nonce so a proof cannot be reused. See the [ZK proof design](zk-proof-design.md).
+
+**Key functions**
+
+| Function | Caller | Description |
+| -------- | ------ | ----------- |
+| `initialize(admin, vk_hash, circuit_version)` | deployer | One-time setup: stores admin, verification-key hash, and circuit version |
+| `verify_score_range(proof, public_inputs)` | anyone | Returns true if the proof shows the committed score exceeds the threshold |
+| `verify_and_consume(consumer, proof, public_inputs, nonce)` | consumer | Verifies a score-range proof and consumes the nonce to prevent replay |
+| `verify_score_tier(proof, public_inputs)` | anyone | Returns the verified tier level for a tier-band proof |
+| `verify_tier_and_consume(consumer, proof, public_inputs, nonce)` | consumer | Verifies a tier proof and consumes the nonce to prevent replay |
+| `get_tier_thresholds()` | anyone | Returns the tier lower bounds (Bronze 600, Silver 700, Gold 800) |
+| `get_vk_hash()` | anyone | Returns the stored verification-key hash |
+| `get_circuit_version()` | anyone | Returns the expected circuit version |
+
+---
+
+## Packages
+
+| Package | Path | Role |
+| ------- | ---- | ---- |
+| TypeScript SDK (`@stellar-did-credit/sdk`) | `packages/sdk` | Typed client wrapping the contracts for application developers, including governance helpers. |
+| Reference feeder (`@stellar-did-credit/feeder`) | `packages/feeder` | Trusted-feeder implementation that syncs Horizon transaction stats and VC inputs into `credit-oracle`. |
+| CLI (`@stellar-did-credit/cli`) | `packages/cli` | Command-line interface for identity, credit-score, revocation, and governance operations from a terminal. |
+| ZK circuit (`zk-circuit`) | `zk/circuit` | Groth16 circuit (arkworks-rs, BLS12-381) encoding the scoring formula, the Poseidon score commitment, range proofs (`score > threshold`), and tier-band proofs. |
+| ZK WASM prover (`@stellar-did-credit/zk-wasm`) | `packages/zk-wasm` | WASM bindings adapting `zk/circuit` to JavaScript, with a Web Worker wrapper so proof generation does not block the main thread. Proofs are verified on-chain by `score-range-verifier`. |
 
 ---
 
 ## Admin Transfer Two-Step Flow
 
-All three contracts (`identity-oracle`, `credit-oracle`, and `revocation-registry`) use a two-step process to transfer the `Admin` role to a new address. This design ensures that the contract never ends up in an unrecoverable state if an incorrect admin address is accidentally proposed (e.g., a typo in the address, or an address the user doesn't possess the private key for).
+The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts use a two-step process to transfer the `Admin` role to a new address. This design ensures that the contract never ends up in an unrecoverable state if an incorrect admin address is accidentally proposed (e.g., a typo in the address, or an address the user doesn't possess the private key for).
 
 ### Flow Mechanics
 
@@ -190,7 +254,7 @@ env.storage().instance().extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUN
 
 ### Covered functions
 
-All three contracts apply this pattern in `initialize` and every admin-gated function:
+The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts apply this pattern in `initialize` and every admin-gated function listed below:
 
 **identity-oracle**
 - `initialize`, `register_issuer`, `deregister_issuer`, `upgrade`
@@ -291,7 +355,7 @@ To migrate a deployment from the cached fallback path to the live cross-contract
 
 ## TTL management
 
-Soroban persistent and instance storage entries have a time-to-live (TTL) measured in ledgers. If an entry's TTL expires, the entry is **archived** (removed from storage). To prevent data loss, all three contracts proactively extend TTLs on every write and provide an admin-only `maintain_storage` function for passive maintenance.
+Soroban persistent and instance storage entries have a time-to-live (TTL) measured in ledgers. If an entry's TTL expires, the entry is **archived** (removed from storage). To prevent data loss, the `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts proactively extend TTLs on every write and provide an admin-only `maintain_storage` function for passive maintenance.
 
 ### Strategy: hybrid (automatic + maintenance)
 
@@ -347,7 +411,7 @@ Soroban persistent and instance storage entries have a time-to-live (TTL) measur
 
 ### Maintenance recommendations
 
-- Deploy an off-chain cron job (or serverless function) that calls `maintain_storage` on all three contracts at least once every **6 months** (well within the 1‑year instance TTL).
+- Deploy an off-chain cron job (or serverless function) that calls `maintain_storage` on the `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts at least once every **6 months** (well within the 1‑year instance TTL).
 - No additional action is needed for persistent entries — their TTLs are extended automatically whenever they are written.
 - If an entry has not been touched for more than ~30 days, it may be archived. This is by design: orphaned data can be garbage-collected by the network.
 
