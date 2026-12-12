@@ -822,6 +822,7 @@ version = "0.1.0"
 dependencies = [
  "credit-oracle",
  "credit-oracle-types",
+ "proptest",
  "soroban-sdk",
 ]
 
@@ -916,6 +917,7 @@ name = "identity-oracle"
 version = "0.1.0"
 dependencies = [
  "credit-oracle-types",
+ "proptest",
  "soroban-sdk",
 ]
 
@@ -1415,6 +1417,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "proptest",
  "soroban-sdk",
  "zk-circuit",
 ]

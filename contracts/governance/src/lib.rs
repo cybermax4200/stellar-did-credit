@@ -3,6 +3,8 @@
 //!
 //! Provides on-chain proposal creation, voting, and execution that can
 //! update the credit-oracle's scoring weights through a community vote.
+#[cfg(test)]
+extern crate std;
 use credit_oracle_types::{CreditOracleClient, CreditOracleError, ScoringWeights};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String,
@@ -3219,3 +3221,6 @@ mod tests {
         assert!(found_event, "ProposalCreated event with metadata_cid must be emitted");
     }
 }
+
+#[cfg(test)]
+mod prop_tests;

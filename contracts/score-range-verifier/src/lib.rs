@@ -1641,3 +1641,6 @@ mod tests {
         assert!(res.is_err());
     }
 }
+
+#[cfg(test)]
+mod prop_tests;
