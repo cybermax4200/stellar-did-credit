@@ -4,17 +4,17 @@
 
 The governance contract provides on-chain proposal creation, weighted voting, and multi-step execution for updating the credit-oracle's scoring weights. A successful proposal does not change weights immediately — it queues them through the credit-oracle's own 24-hour timelock, giving the community two separate reaction windows before any weight change takes effect.
 
-**Important note on naming:** No separate `governor` role exists in the credit-oracle contract today. Older test snapshot filenames in the repository and sections of `WEIGHTED_VOTING_DESIGN.md` reference a governor-registration flow that was never merged into the deployed credit-oracle code. The actual mechanism by which governance controls the credit-oracle is that the governance contract *itself becomes the stored admin address* of the credit-oracle via the two-step admin-transfer flow (`propose_new_admin` + `accept_admin`). There is no whitelist of "governors" on the credit-oracle side — only a single admin, which after setup is the governance contract address. This distinction matters for security analysis: compromising the governance contract's admin is equivalent to compromising the credit-oracle's admin.
+**Important note on naming:** No separate `governor` role exists in the credit-oracle contract today. Older test snapshot filenames in the repository reference a governor-registration flow that was never merged into the deployed credit-oracle code. The actual mechanism by which governance controls the credit-oracle is that the governance contract *itself becomes the stored admin address* of the credit-oracle via the two-step admin-transfer flow (`propose_new_admin` + `accept_admin`). There is no whitelist of "governors" on the credit-oracle side — only a single admin, which after setup is the governance contract address. This distinction matters for security analysis: compromising the governance contract's admin is equivalent to compromising the credit-oracle's admin.
 
 **Current design decisions (not a tokenized DAO):**
 
 - Voting power is assigned by the governance contract's admin via `register_voter`. This is a permissioned model suitable for an initial trusted set of stewards while the protocol stabilizes on testnet.
-- Token-based voting (e.g., SEP-41 token balance snapshot at proposal creation) is explicitly out of scope for the current implementation. See `WEIGHTED_VOTING_DESIGN.md` in the repository root for the original design rationale and out-of-scope items.
+- Token-based voting (e.g., SEP-41 token balance snapshot at proposal creation) is explicitly out of scope for the current implementation. See the out-of-scope items in the governance design for the original rationale.
 - Each voter may cast multiple partial votes on a single proposal up to their registered weight, and weights are tracked per-proposal so the same voter can vote fully on concurrent proposals without conflict.
 
 Related reading:
 
-- [Architecture Guide](architecture.md) — ADR-003 (governance respects credit-oracle timelock) and the admin-transfer two-step flow.
+- [Architecture Guide](architecture.md) — ADR-003: Governance weight changes respect credit-oracle timelock. See also [ADR-003](adr/adr-003-governance-timelock.md) for the full decision record.
 - [Epoch Model](epoch-model.md) — Instance TTL requirements, weight timelock semantics, and the relationship between admin-gated calls and contract liveness.
 - [Scoring Specification](scoring-spec.md) — What the three scoring weights (vc, tx, repayment) actually control in the credit score formula.
 
@@ -621,7 +621,7 @@ Test before mainnet: after step 6, try `credit_oracle.register_feeder(initial_ad
 
 ## 6. Governance ↔ Credit-Oracle Admin Relationship
 
-Repeating the key point from §1 for visibility: **there is no separate governor role or register_governor function in the credit-oracle today**, despite older test snapshot filenames and the `WEIGHTED_VOTING_DESIGN.md` document using that language.
+Repeating the key point from §1 for visibility: **there is no separate governor role or register_governor function in the credit-oracle today**, despite older test snapshot filenames using that language.
 
 The actual control path is:
 
@@ -641,7 +641,7 @@ The actual control path is:
 
 How governance satisfies `stored_admin.require_auth()` in cross-contract calls: Soroban's auth model considers the calling contract address to be the authenticated principal when a contract invokes another contract (as opposed to the top-level EOA signer). When `governance.execute` does `client.propose_weights(...)`, the credit-oracle sees the caller = `gov_id` — which IS the stored admin after the two-step transfer runs. This is why `accept_oracle_admin` is necessary: without it, the credit-oracle's stored admin is still the original EOA, and governance-initiated calls fail auth.
 
-Why governance's `execute` calls `propose_weights` rather than applying weights immediately (ADR-003 from `docs/architecture.md`):
+Why governance's `execute` calls `propose_weights` rather than applying weights immediately (ADR-003: Governance weight changes respect credit-oracle timelock):
 
 > Early designs called `update_weights` (which no longer exists) directly, bypassing the credit-oracle's built-in 24-hour reaction window. `propose_weights` + a separate `apply_weights` gives the community an auditable, non-bypassable pending-weight state during that window. Anyone watching the credit-oracle can see the exact weights that are about to activate, well in advance.
 
