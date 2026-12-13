@@ -59,10 +59,14 @@ graph TB
     OFF_USER[User / DID keypair]
     OFF_ISSUER[Credential Issuer]
     OFF_IPFS[(IPFS — DID docs & VCs)]
+    OFF_FEEDER[Feeder\npackages/feeder]
+    OFF_ZKWASM[zk-wasm prover\npackages/zk-wasm]
 
     SC_IO[identity-oracle\nDID anchor · VC hash registry]
     SC_CO[credit-oracle\nScore computation · Repayment history]
     SC_RR[revocation-registry\nVC status list]
+    SC_GOV[governance\nProposals · voting · weight updates]
+    SC_SRV[score-range-verifier\nGroth16 score-range / tier proofs]
 
     CON_LENDER[DeFi Lender]
     CON_ANCHOR[Stellar Anchor]
@@ -78,6 +82,12 @@ graph TB
     SC_CO       -->|get_score| CON_LENDER
     SC_CO       -->|get_score| CON_ANCHOR
     SC_IO       -->|verify_vc| CON_VERIFIER
+    OFF_FEEDER  -->|update_tx_stats| SC_CO
+    SC_GOV      -->|holds oracle admin · queues/applies weights| SC_CO
+    SC_CO       -->|get_governance| SC_GOV
+    OFF_ZKWASM  -->|Groth16 proof| SC_SRV
+    SC_SRV      -->|verify_score_range / verify_score_tier| CON_LENDER
+    SC_SRV      -->|verify_score_range / verify_score_tier| CON_VERIFIER
 ```
 
 ---
@@ -171,10 +181,17 @@ Maintains an on-chain list of revoked credential hashes. Revocation status is ke
 
 Verifies zero-knowledge proofs that a committed credit score falls within a specified range without revealing the exact score. The embedded verification key is currently a placeholder until the trusted setup is complete; it must be replaced before mainnet deployment.
 
-| Function                             | Description                  |
-| ------------------------------------ | ---------------------------- |
-| `initialize(admin)`                  | Initializes the verifier     |
-| `verify_proof(proof, public_inputs)` | Verifies a score-range proof |
+| Function                                                                      | Description                                                                                                  |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `initialize(admin, vk_hash, circuit_version)`                                 | One-time setup: stores admin, verification-key hash, and circuit version                                     |
+| `verify_score_range(proof, public_inputs)`                                    | Read-only: verifies a Groth16 proof that the committed score exceeds `threshold`; returns `bool`             |
+| `verify_and_consume(consumer, proof, public_inputs, nonce)`                   | Stateful verify with replay protection; requires `consumer` auth and records the proof+nonce as consumed     |
+| `verify_score_tier(proof, public_inputs)`                                     | Read-only: returns the verified tier (`1`=Bronze, `2`=Silver, `3`=Gold), or `0` if the proof does not verify |
+| `verify_tier_and_consume(consumer, proof, public_inputs, nonce)`              | Stateful tier verify with replay protection; requires `consumer` auth, returns the verified tier or `0`      |
+| `get_tier_thresholds()`                                                       | Returns the tier lower bounds `[600, 700, 800]`                                                              |
+| `get_vk_hash()`                                                               | Returns the stored verification-key hash, if initialized                                                     |
+| `get_circuit_version()`                                                       | Returns the stored circuit version, if initialized                                                           |
+| `get_admin()`                                                                 | Returns the stored admin, if initialized                                                                     |
 
 ---
 
@@ -182,11 +199,16 @@ Verifies zero-knowledge proofs that a committed credit score falls within a spec
 
 ### Testnet
 
-| Contract            | Address                                                    | Explorer                                                                                                          |
-| ------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| identity-oracle     | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | [view](https://stellar.expert/explorer/testnet/contract/CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX) |
-| credit-oracle       | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | [view](https://stellar.expert/explorer/testnet/contract/CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX) |
-| revocation-registry | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | [view](https://stellar.expert/explorer/testnet/contract/CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX) |
+The addresses below are placeholders (`CXXXX...`) as recorded in [deployments.testnet.json](deployments.testnet.json); they are not live contract addresses, so no explorer links are provided. Run `bash scripts/deploy.sh` to deploy your own instance, which writes the real addresses back to that file.
+
+| Contract            | Address                                                    | Explorer |
+| ------------------- | ---------------------------------------------------------- | -------- |
+| identity-oracle     | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | —        |
+| credit-oracle       | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | —        |
+| revocation-registry | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | —        |
+| governance          | `CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX` | —        |
+
+`score-range-verifier` is implemented in `contracts/score-range-verifier` but is not deployed by `scripts/deploy.sh` and has no address recorded in `deployments.testnet.json`; its embedded verification key is a placeholder until the trusted setup is complete (see [docs/zk-trusted-setup.md](docs/zk-trusted-setup.md)).
 
 Full deployment record: [deployments.testnet.json](deployments.testnet.json). Run `bash scripts/deploy.sh` to deploy your own instance.
 
@@ -257,7 +279,7 @@ pnpm test
 ### Deploy to testnet
 
 ```bash
-# Fund your deployer key and deploy all three contracts in one step
+# Fund your deployer key and deploy all four contracts in one step
 bash scripts/deploy.sh --fund
 ```
 
@@ -295,6 +317,7 @@ cargo test -p identity-oracle
 cargo test -p credit-oracle
 cargo test -p revocation-registry
 cargo test -p governance
+cargo test -p score-range-verifier
 
 # Run integration tests only
 cargo test -p integration-tests
@@ -313,29 +336,59 @@ stellar-did-credit/
 │   │   └── src/lib.rs          # DID anchor + VC hash registry
 │   ├── credit-oracle/
 │   │   └── src/lib.rs          # Score computation + repayment history
+│   ├── credit-oracle-types/
+│   │   └── src/lib.rs          # Shared types (errors, VC records) for credit-oracle consumers
 │   ├── revocation-registry/
 │   │   └── src/lib.rs          # VC status list
 │   ├── governance/
 │   │   └── src/lib.rs          # On-chain proposals + voting for weight updates
+│   ├── score-range-verifier/
+│   │   └── src/lib.rs          # Groth16 score-range / tier proof verifier
 │   └── tests/
-│       └── src/integration_test.rs  # Cross-contract integration tests
+│       └── src/                # Cross-contract integration tests (integration_test.rs, gas_profiling.rs, ttl_expiry_tests.rs)
 ├── packages/
 │   ├── sdk/
 │   │   └── src/index.ts        # TypeScript SDK
 │   ├── issuer-example/
 │   │   └── src/issue.ts        # Minimal issuer script (hash + anchor a VC)
-│   └── feeder/
-│       └── src/index.ts        # Reference feeder (syncs Horizon stats + VC count to credit-oracle)
+│   ├── feeder/
+│   │   └── src/index.ts        # Reference feeder (syncs Horizon stats + VC count to credit-oracle)
+│   ├── cli/
+│   │   └── src/index.ts        # Command-line interface (@stellar-did-credit/cli)
+│   └── zk-wasm/
+│       └── src/                # WASM prover (lib.rs) + TypeScript/worker wrapper (index.ts, worker.ts)
+├── zk/
+│   └── circuit/
+│       ├── Cargo.toml          # zk-circuit crate (Groth16, BLS12-381)
+│       └── src/                # Score circuit, commitment, range/merkle gadgets, ceremony tooling
 ├── docs/
+│   ├── adr-001-avg-counterparties-binding.md
+│   ├── adr-004-relative-governance-quorum.md
 │   ├── architecture.md         # Full component breakdown
 │   ├── did-spec.md             # DID method specification
-│   ├── governance.md           # Governance contract: reference, integration, security
 │   ├── epoch-model.md          # TTL management, compute cooldown, weight timelock
+│   ├── event-indexing.md
+│   ├── gas-costs.md
+│   ├── governance.md           # Governance contract: reference, integration, security
+│   ├── governance-proposal-id-walkthrough.md
 │   ├── issuer-guide.md         # Issuer integration guide (VC format, hashing, key management)
+│   ├── mainnet-deployment.md
 │   ├── scoring-spec.md         # Scoring formula + worked examples
-│   └── zk-proof-design.md      # Phase 4 ZK selective disclosure design
+│   ├── security-reentrancy.md
+│   ├── set_vc_count-migration.md
+│   ├── storage-migration-strategy.md
+│   ├── upgrade-guide.md
+│   ├── vc-weighting-design.md
+│   ├── zk-proof-design.md      # Phase 4 ZK selective disclosure design
+│   ├── zk-spec.md
+│   └── zk-trusted-setup.md
 ├── scripts/
-│   └── deploy.sh               # Testnet deployment script
+│   ├── deploy.sh               # Testnet deployment script
+│   ├── check-dependency-audit.cjs
+│   ├── estimate-gas.sh
+│   ├── smoke-test-testnet.sh
+│   ├── test-deploy-parsing.sh
+│   └── verify-deployment.sh
 ├── Cargo.toml                  # Workspace root
 ├── pnpm-workspace.yaml
 ├── CONTRIBUTING.md
@@ -463,56 +516,19 @@ await feeder.runCycle();
 
 ## Component status
 
-| Component               | Status         | Notes                                |
-| ----------------------- | -------------- | ------------------------------------ |
-| identity-oracle         | ✅ Complete    | All functions implemented and tested |
-| credit-oracle           | ✅ Complete    | Scoring formula live on testnet      |
-| revocation-registry     | ✅ Complete    | Batch revocation supported           |
-| score-range-verifier    | 🚧 In progress | Placeholder VK; real trusted setup required before testnet use. |
-| TypeScript SDK          | 🚧 In progress | `getScore` done, rest open           |
-| Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`  |
-| CLI tool                | ✅ Complete    | `packages/cli`                       |
-| Cross-contract vc_count | 📋 Planned     |                                      |
-| ZK proof layer          | 📋 Research    |                                      |
-| Governance contract     | 📋 Planned     |                                      |
-| Component               | Status         | Notes                                                                |
-| ----------------------- | -------------- | -------------------------------------------------------------------- |
-| identity-oracle         | ✅ Complete    | All functions implemented and tested                                 |
-| credit-oracle           | ✅ Complete    | Scoring formula live on testnet                                      |
-| revocation-registry     | ✅ Complete    | Batch revocation supported                                           |
-| governance              | ✅ Complete    | Admin-registered voter weights, double timelock, see [docs/governance.md](docs/governance.md) |
-| score-range-verifier    | 🚧 In progress | Placeholder VK; real trusted setup required before testnet use.     |
-| TypeScript SDK          | 🚧 In progress | Core identity, credit, revocation, and governance helpers available |
-| Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`                                  |
-| CLI tool                | 📋 Planned     |                                                                      |
-| Cross-contract vc_count | 📋 Planned     |                                                                      |
-| ZK proof layer          | 📋 Research    |                                                                      |
-| Token-weighted DAO vote | 📋 Planned     | Current governance uses admin-assigned weights; token model is future |
 | Component               | Status         | Notes                                                                                         |
 | ----------------------- | -------------- | --------------------------------------------------------------------------------------------- |
 | identity-oracle         | ✅ Complete    | All functions implemented and tested                                                          |
 | credit-oracle           | ✅ Complete    | Scoring formula live on testnet                                                               |
 | revocation-registry     | ✅ Complete    | Batch revocation supported                                                                    |
-| TypeScript SDK          | 🚧 In progress | `getScore` done, rest open                                                                    |
-| Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`                                                           |
-| CLI tool                | ✅ Complete    | `packages/cli`                                                                                |
-| Cross-contract vc_count | 📋 Planned     |                                                                                               |
-| ZK proof layer          | 📋 Research    |                                                                                               |
-| Governance contract     | 📋 Planned     |                                                                                               |
-| Component               | Status         | Notes                                                                                         |
-| ----------------------- | -------------- | --------------------------------------------------------------------                          |
-| identity-oracle         | ✅ Complete    | All functions implemented and tested                                                          |
-| credit-oracle           | ✅ Complete    | Scoring formula live on testnet                                                               |
-| revocation-registry     | ✅ Complete    | Batch revocation supported                                                                    |
 | governance              | ✅ Complete    | Admin-registered voter weights, double timelock, see [docs/governance.md](docs/governance.md) |
+| score-range-verifier    | 🚧 In progress | Placeholder VK; production trusted setup required before mainnet use                          |
 | TypeScript SDK          | 🚧 In progress | Core identity, credit, revocation, and governance helpers available                           |
 | Feeder                  | ✅ Complete    | Reference impl in `packages/feeder`                                                           |
-| CLI tool                | 📋 Planned     |                                                                                               |
-| Cross-contract vc_count | 📋 Planned     |                                                                                               |
-| ZK proof layer          | 📋 Research    |                                                                                               |
+| CLI tool                | ✅ Complete    | `packages/cli`                                                                                |
+| Cross-contract vc_count | ✅ Complete    | credit-oracle reads active VC count from identity-oracle when configured (`set_identity_oracle`) |
+| ZK proof layer          | 🚧 In progress | `zk/circuit` circuit, `score-range-verifier`, and `packages/zk-wasm` prover implemented; production VK pending |
 | Token-weighted DAO vote | 📋 Planned     | Current governance uses admin-assigned weights; token model is future                         |
-
----
 
 ---
 
@@ -881,22 +897,22 @@ stellar-did governance list [--from <id>] [--limit <n>]
 
 ## Roadmap
 
-**Phase 1 — Foundation (current)**
+**Phase 1 — Foundation (complete)**
 Four core contracts deployed on testnet. Governance contract live with admin-registered voters. TypeScript SDK for score reading. Passing CI.
 
-**Phase 2 — SDK & tooling (contributors)**
-Full TypeScript SDK with DID creation, VC issuance, revocation, and governance client helpers. CLI tool for developers.
+**Phase 2 — SDK & tooling (complete)**
+Full TypeScript SDK with DID creation, VC issuance, revocation, and governance client helpers. CLI tool for developers (`packages/cli`).
 
-**Phase 3 — Cross-contract integration**
-credit-oracle reads `vc_count` directly from identity-oracle via cross-contract call. Score freshness enforcement.
+**Phase 3 — Cross-contract integration (complete)**
+credit-oracle reads the active VC count directly from identity-oracle via cross-contract call (when configured via `set_identity_oracle`). Score freshness enforcement via `is_score_expired`.
 
-**Phase 4 — Privacy layer**
-ZK proof circuit for selective score disclosure — prove "score > 650" without revealing the exact number or underlying credentials. Design document: [docs/zk-proof-design.md](docs/zk-proof-design.md).
+**Phase 4 — Privacy layer (current)**
+ZK proof circuit for selective score disclosure — prove "score > 650" without revealing the exact number or underlying credentials. The `zk/circuit` Groth16 circuit, the `score-range-verifier` contract (threshold and tier proofs), and the `packages/zk-wasm` prover are implemented; a production trusted-setup verification key is still pending before mainnet use. Design document: [docs/zk-proof-design.md](docs/zk-proof-design.md).
 
 **Phase 5 — Tokenized governance (future)**
 Token-weighted voting (SEP-41), stake delegation, and full DAO tooling. Replaces the current admin-registered voter model.
 
-**Phase 6 — Mainnet**
+**Phase 6 — Mainnet (future)**
 Security audit. Mainnet deployment. Issuer onboarding program.
 
 ---
