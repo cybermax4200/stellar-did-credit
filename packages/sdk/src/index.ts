@@ -1658,9 +1658,16 @@ export class StellarDIDCreditSDK {
    * @throws SDKError with code `INVALID_VC_HASH` for a non-32-byte hash
    * @throws SDKError with code `NOT_REGISTERED_ISSUER` for `IssuerMismatch`
    */
-  async revokeVC(issuerKeypair: KeypairLike, vcHash: Buffer): Promise<string> {
+  async revokeVC(issuerKeypair: KeypairLike, vcHash: Buffer, reason?: number): Promise<string> {
     if (vcHash.length !== 32) {
       throw new SDKError("INVALID_VC_HASH", "vcHash must be exactly 32 bytes");
+    }
+
+    if (reason !== undefined && (!Number.isInteger(reason) || reason < 0 || reason > 4)) {
+      throw new SDKError(
+        "INVALID_REVOCATION_REASON",
+        "reason must be an integer between 0 and 4",
+      );
     }
 
     if (!this.config.revocationRegistryId.trim()) {
@@ -1685,17 +1692,17 @@ export class StellarDIDCreditSDK {
     // Convert vcHash Buffer to ScVal
     const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
 
+    const args = [new Address(publicKey).toScVal(), hashScVal];
+    const method = reason === undefined ? "revoke" : "revoke_with_reason";
+    if (reason !== undefined) {
+      args.push(nativeToScVal(reason, { type: "u32" }));
+    }
+
     const tx = new TransactionBuilder(sourceAccount, {
       fee: BASE_FEE,
       networkPassphrase: this.config.networkPassphrase,
     })
-      .addOperation(
-        registryContract.call(
-          "revoke",
-          new Address(publicKey).toScVal(),
-          hashScVal,
-        ),
-      )
+      .addOperation(registryContract.call(method, ...args))
       .setTimeout(this.config.timeoutSeconds ?? 30)
       .build();
 
