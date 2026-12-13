@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-NETWORK="${NETWORK:-mainnet}"
+NETWORK="${NETWORK:-testnet}"
 
 # Look for deployments file
 DEPLOYMENTS_FILE="deployments.${NETWORK}.json"

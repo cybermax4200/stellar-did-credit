@@ -1,10 +1,10 @@
 {
   "network": "testnet",
-  "deployed_at": "2026-05-08T00:00:00Z",
   "contracts": {
-    "identity-oracle": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-    "credit-oracle": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-    "revocation-registry": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-    "governance": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+    "identity-oracle": { "address": "CIDENTITY123" },
+    "credit-oracle": { "address": "CCREDIT123" },
+    "revocation-registry": { "address": "CREVOC123" },
+    "governance": { "address": "CGOVERNANCE123" },
+    "score-range-verifier": { "address": "CVERIFIER123" }
   }
 }

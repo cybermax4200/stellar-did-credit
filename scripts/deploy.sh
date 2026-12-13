@@ -236,7 +236,7 @@ fi
 # Validate deployer key
 # ---------------------------------------------------------------------------
 DEPLOYER_ADDRESS=$(stellar keys address "$SOURCE" 2>&1) || true
-if [[ ! "$DEPLOYER_ADDRESS" =~ ^G[A-Z2-7]{54}$ ]]; then
+if [[ ! "$DEPLOYER_ADDRESS" =~ ^G[A-Z2-7]{55}$ ]]; then
   echo "Error: '$SOURCE' key not found. Run: stellar keys generate --global $SOURCE --network $NETWORK" >&2
   exit 1
 fi
