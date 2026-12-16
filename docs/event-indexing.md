@@ -122,6 +122,24 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Emitted When:** The admin configures the identity-oracle contract ID on the revocation registry.
 - **feeder Action:** None (configuration tracking). Update local cache of the identity-oracle address.
 
+#### BatchLim
+
+- **Topic:** `[Symbol("BatchLim")]`
+- **Data:** `(admin: Address, limit: u32)`
+- **Emitted When:** The admin successfully sets the batch revocation limit.
+
+#### AdProp / AdAccept
+
+- **Topic:** `[Symbol("AdProp")]` or `[Symbol("AdAccept")]`
+- **Data:** `(previous_admin: Address, new_admin: Address)`
+- **Emitted When:** The current admin proposes a transfer, or the proposed admin accepts it. A replacement proposal emits another `AdProp`.
+
+#### Upgrade
+
+- **Topic:** `[Symbol("Upgrade")]`
+- **Data:** `new_wasm_hash: BytesN<32>`
+- **Emitted When:** The admin successfully schedules a contract WASM upgrade.
+
 ### 3. Credit Oracle Events
 
 #### IdentityOracleUpdated
