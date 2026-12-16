@@ -400,6 +400,10 @@ fn mark_vc_revoked_core(
     if transitioned_to_revoked {
         record_last_state_change(env, &subject);
         increment_vcs_revoked(env, 1);
+        env.events().publish(
+            (symbol_short!("VCRev"),),
+            (issuer.clone(), subject.clone(), vc_hash.clone()),
+        );
         if let Some(mut active_count) = load_active_vc_count(env, &subject) {
             active_count = active_count
                 .checked_sub(1)
@@ -704,6 +708,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn migrate(env: Env) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         let version: u32 = env
             .storage()
@@ -756,9 +761,13 @@ impl IdentityOracle {
             soroban_sdk::vec![&env, env.current_contract_address().into_val(&env)],
         ) {
             Ok(Ok(())) => {
+                let previous: Option<Address> =
+                    env.storage().instance().get(&DataKey::RevocationRegistryId);
                 env.storage()
                     .instance()
                     .set(&DataKey::RevocationRegistryId, &registry_id);
+                env.events()
+                    .publish((symbol_short!("RegSet"),), (previous, registry_id));
                 Ok(())
             }
             _ => Err(IdentityOracleError::InvalidRevocationRegistry),
@@ -769,6 +778,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn register_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -812,6 +822,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn deregister_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -874,12 +885,25 @@ impl IdentityOracle {
     ) -> Result<(), IdentityOracleError> {
         ensure_not_paused(&env)?;
         issuer.require_auth();
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone()))
+            .unwrap_or(false)
+        {
+            return Err(IdentityOracleError::IssuerNotRegistered);
+        }
         if issuer == delegate {
             return Err(IdentityOracleError::InvalidIssuerDelegate);
         }
 
         let key = DataKey::IssuerDelegate(issuer.clone(), delegate.clone());
-        if env.storage().persistent().get::<_, bool>(&key).unwrap_or(false) {
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&key)
+            .unwrap_or(false)
+        {
             return Err(IdentityOracleError::IssuerDelegateAlreadyExists);
         }
 
@@ -905,7 +929,12 @@ impl IdentityOracle {
         issuer.require_auth();
 
         let key = DataKey::IssuerDelegate(issuer.clone(), delegate.clone());
-        if !env.storage().persistent().get::<_, bool>(&key).unwrap_or(false) {
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&key)
+            .unwrap_or(false)
+        {
             return Err(IdentityOracleError::IssuerDelegateNotFound);
         }
 
@@ -961,6 +990,7 @@ impl IdentityOracle {
             return Err(IdentityOracleError::InvalidCID);
         }
 
+        let is_new = !Self::has_anchored_did(env.clone(), subject.clone());
         env.storage()
             .persistent()
             .set(&DataKey::DIDDocument(subject.clone()), &did_doc_cid);
@@ -970,7 +1000,9 @@ impl IdentityOracle {
             PERS_TTL_EXTEND,
         );
         record_last_state_change(&env, &subject);
-        increment_dids_anchored(&env);
+        if is_new {
+            increment_dids_anchored(&env);
+        }
         env.events()
             .publish((symbol_short!("DIDAnch"),), (subject, did_doc_cid));
         Ok(())
@@ -1196,6 +1228,9 @@ impl IdentityOracle {
     ///
     /// Auth: The `subject` must provide a valid signature.
     pub fn reactivate_identity(env: Env, subject: Address) {
+        if let Err(error) = ensure_not_paused(&env) {
+            soroban_sdk::panic_with_error!(&env, error);
+        }
         subject.require_auth();
 
         env.storage()
@@ -1465,13 +1500,15 @@ impl IdentityOracle {
     /// Auth: current admin only â€” verified via `require_admin`.
     pub fn propose_new_admin(env: Env, new_admin: Address) -> Result<(), IdentityOracleError> {
         ensure_not_paused(&env)?;
-        require_admin(&env);
+        let admin = require_admin(&env);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
+        env.events()
+            .publish((symbol_short!("AdProp"),), (admin, new_admin));
         Ok(())
     }
 
@@ -1497,8 +1534,15 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        let previous: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events()
+            .publish((symbol_short!("AdAccept"),), (previous, new_admin));
         Ok(())
     }
 
@@ -1511,7 +1555,10 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
         Ok(())
     }
 
@@ -1570,6 +1617,14 @@ impl IdentityOracle {
             }
         }
         result
+    }
+
+    /// Return whether an issuer is currently trusted to issue credentials.
+    pub fn is_trusted_issuer(env: Env, issuer: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TrustedIssuer(issuer))
+            .unwrap_or(false)
     }
 
     /// Returns the currently registered (non-deregistered) trusted issuers, bounded to the first page.
@@ -2604,6 +2659,24 @@ mod tests {
     }
 
     #[test]
+    fn test_upgrade_emits_wasm_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+        // Soroban SDK 22.0.11 doctest contract, used as a valid upgrade target.
+        let wasm = include_bytes!("../test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+        client.upgrade(&hash);
+        let (id, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(id, contract_id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(emitted, hash);
+    }
+
+    #[test]
     fn test_upgrade_rejects_without_admin_auth() {
         let env = Env::default();
         env.mock_all_auths();
@@ -2672,6 +2745,96 @@ mod tests {
 
         client.unpause();
         assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_paused_issuer_management_migration_and_reactivation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let new_issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.deactivate_identity(&subject);
+        client.pause();
+
+        assert_eq!(
+            client.try_register_issuer(&new_issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_deregister_issuer(&issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_migrate(),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_reactivate_identity(&subject),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                IdentityOracleError::ContractPaused as u32,
+            )))
+        );
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone())),
+                Some(true)
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(new_issuer.clone())),
+                None
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::Deactivated(subject.clone())),
+                Some(true)
+            );
+        });
+        client.unpause();
+        client.register_issuer(&new_issuer);
+        client.deregister_issuer(&issuer);
+        client.migrate();
+        client.reactivate_identity(&subject);
+    }
+
+    #[test]
+    fn test_delegation_requires_registered_issuer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
+        env.as_contract(&contract_id, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::IssuerDelegate(issuer.clone(), delegate.clone())));
+        });
+        client.register_issuer(&issuer);
+        client.add_issuer_delegate(&issuer, &delegate);
+        client.remove_issuer_delegate(&issuer, &delegate);
+        client.deregister_issuer(&issuer);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
     }
 
     #[test]
@@ -2816,6 +2979,11 @@ mod tests {
 
         let stats = client.get_protocol_stats();
         assert_eq!(stats.total_dids_anchored, 1);
+
+        let updated_cid = String::from_str(&env, "ipfs://QmUpdatedDIDStats");
+        client.anchor_did(&subject, &updated_cid);
+        assert_eq!(client.get_protocol_stats().total_dids_anchored, 1);
+        assert_eq!(client.get_did_document(&subject), Some(updated_cid));
 
         let subject2 = Address::generate(&env);
         let cid2 = String::from_str(&env, "ipfs://QmTestDIDStats2");
