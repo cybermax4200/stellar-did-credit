@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `revocation-registry`: return `NotAuthorized` for uninitialized admin actions, reject repeated pauses with `ContractPaused`, and emit admin, batch limit, and upgrade events (#1343)
+
 - `governance`: prevent proposal execution while credit-oracle weights are under an active timelock; allow execution after the timelock expires (#1169)
 - SDK: restore the missing `IssuerTier` result type used by `listIssuerTiers` (#1071).
 - CLI: restore missing issuer-tier formatting helpers for `get`, `list`, and `set` commands (#1071).

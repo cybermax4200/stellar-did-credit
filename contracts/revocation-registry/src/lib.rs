@@ -11,14 +11,14 @@ use soroban_sdk::{
 // Auth helper
 // ---------------------------------------------------------------------------
 
-fn require_admin(env: &Env) -> Address {
+fn require_admin(env: &Env) -> Result<Address, RevocationRegistryError> {
     let admin: Address = env
         .storage()
         .instance()
         .get(&RevocationKey::Admin)
-        .expect("not initialized");
+        .ok_or(RevocationRegistryError::NotAuthorized)?;
     admin.require_auth();
-    admin
+    Ok(admin)
 }
 
 fn ensure_not_paused(env: &Env) -> Result<(), RevocationRegistryError> {
@@ -187,8 +187,10 @@ impl RevocationRegistry {
         Ok(())
     }
 
+    /// Pause revocations; returns ContractPaused if already paused.
     pub fn pause(env: Env) -> Result<(), RevocationRegistryError> {
-        require_admin(&env);
+        require_admin(&env)?;
+        ensure_not_paused(&env)?;
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -260,7 +262,7 @@ impl RevocationRegistry {
         limit: u32,
     ) -> Result<(), RevocationRegistryError> {
         ensure_not_paused(&env)?;
-        let stored_admin = require_admin(&env);
+        let stored_admin = require_admin(&env)?;
         if admin != stored_admin {
             return Err(RevocationRegistryError::NotAuthorized);
         }
@@ -273,6 +275,8 @@ impl RevocationRegistry {
         env.storage()
             .instance()
             .set(&RevocationKey::BatchLimit, &limit);
+        env.events()
+            .publish((symbol_short!("BatchLim"),), (admin, limit));
         Ok(())
     }
 
@@ -281,7 +285,7 @@ impl RevocationRegistry {
         identity_oracle_id: Address,
     ) -> Result<(), RevocationRegistryError> {
         ensure_not_paused(&env)?;
-        require_admin(&env);
+        require_admin(&env)?;
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -294,13 +298,15 @@ impl RevocationRegistry {
     }
 
     pub fn propose_new_admin(env: Env, new_admin: Address) -> Result<(), RevocationRegistryError> {
-        require_admin(&env);
+        let admin = require_admin(&env)?;
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         env.storage()
             .instance()
             .set(&RevocationKey::PendingAdmin, &new_admin);
+        env.events()
+            .publish((symbol_short!("AdProp"),), (admin, new_admin));
         Ok(())
     }
 
@@ -320,12 +326,19 @@ impl RevocationRegistry {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        let previous: Address = env
+            .storage()
+            .instance()
+            .get(&RevocationKey::Admin)
+            .ok_or(RevocationRegistryError::NotAuthorized)?;
         env.storage()
             .instance()
             .set(&RevocationKey::Admin, &new_admin);
         env.storage()
             .instance()
             .remove(&RevocationKey::PendingAdmin);
+        env.events()
+            .publish((symbol_short!("AdAccept"),), (previous, new_admin));
         Ok(())
     }
 
@@ -608,7 +621,7 @@ impl RevocationRegistry {
 
     pub fn maintain_storage(env: Env) -> Result<(), RevocationRegistryError> {
         ensure_not_paused(&env)?;
-        require_admin(&env);
+        require_admin(&env)?;
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -617,11 +630,14 @@ impl RevocationRegistry {
 
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), RevocationRegistryError> {
         ensure_not_paused(&env)?;
-        require_admin(&env);
+        require_admin(&env)?;
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
         Ok(())
     }
 }
@@ -633,6 +649,99 @@ mod tests {
     use soroban_sdk::testutils::Events;
     use soroban_sdk::TryIntoVal;
     use soroban_sdk::{testutils::Address as _, Env};
+
+    #[test]
+    fn admin_operations_return_typed_error_before_initialization() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[0; 32]);
+        let expected = Err(Ok(RevocationRegistryError::NotAuthorized));
+        assert_eq!(client.try_pause(), expected);
+        assert_eq!(client.try_set_batch_limit(&admin, &10), expected);
+        assert_eq!(client.try_set_identity_oracle(&admin), expected);
+        assert_eq!(client.try_propose_new_admin(&admin), expected);
+        assert_eq!(client.try_maintain_storage(), expected);
+        assert_eq!(client.try_upgrade(&hash), expected);
+        assert!(env.events().all().is_empty());
+    }
+
+    #[test]
+    fn repeated_pause_is_rejected_without_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        client.pause();
+        assert_eq!(
+            client.try_pause(),
+            Err(Ok(RevocationRegistryError::ContractPaused))
+        );
+        assert!(env.events().all().is_empty());
+        assert!(client.is_paused());
+        client.unpause(&admin);
+        client.pause();
+        assert!(client.is_paused());
+    }
+
+    #[test]
+    fn admin_and_batch_limit_events_include_payloads() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let next = Address::generate(&env);
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_set_batch_limit(&admin, &0),
+            Err(Ok(RevocationRegistryError::InvalidBatchLimit))
+        );
+        assert!(env.events().all().is_empty());
+        client.set_batch_limit(&admin, &10);
+        let (contract, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(contract, id);
+        assert_eq!(topics, (symbol_short!("BatchLim"),).into_val(&env));
+        let value: (Address, u32) = data.try_into_val(&env).unwrap();
+        assert_eq!(value, (admin.clone(), 10));
+        client.propose_new_admin(&next);
+        let (_, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(topics, (symbol_short!("AdProp"),).into_val(&env));
+        let value: (Address, Address) = data.try_into_val(&env).unwrap();
+        assert_eq!(value, (admin.clone(), next.clone()));
+        assert_eq!(
+            client.try_accept_admin(&Address::generate(&env)),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert!(env.events().all().is_empty());
+        client.accept_admin(&next);
+        let (_, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(topics, (symbol_short!("AdAccept"),).into_val(&env));
+        let value: (Address, Address) = data.try_into_val(&env).unwrap();
+        assert_eq!(value, (admin, next));
+    }
+
+    #[test]
+    fn upgrade_emits_new_wasm_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        client.initialize(&Address::generate(&env));
+        // Soroban SDK 22.0.11 doctest contract, used as a valid upgrade target.
+        let wasm = include_bytes!("../test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+        client.upgrade(&hash);
+        let (contract, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(contract, id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let value: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(value, hash);
+    }
 
     #[test]
     fn test_set_batch_limit_and_enforce() {
