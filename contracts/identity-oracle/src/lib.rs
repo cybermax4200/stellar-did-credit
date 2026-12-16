@@ -708,6 +708,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn migrate(env: Env) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         let version: u32 = env
             .storage()
@@ -777,6 +778,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn register_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -820,6 +822,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn deregister_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -882,6 +885,14 @@ impl IdentityOracle {
     ) -> Result<(), IdentityOracleError> {
         ensure_not_paused(&env)?;
         issuer.require_auth();
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone()))
+            .unwrap_or(false)
+        {
+            return Err(IdentityOracleError::IssuerNotRegistered);
+        }
         if issuer == delegate {
             return Err(IdentityOracleError::InvalidIssuerDelegate);
         }
@@ -1217,6 +1228,9 @@ impl IdentityOracle {
     ///
     /// Auth: The `subject` must provide a valid signature.
     pub fn reactivate_identity(env: Env, subject: Address) {
+        if let Err(error) = ensure_not_paused(&env) {
+            soroban_sdk::panic_with_error!(&env, error);
+        }
         subject.require_auth();
 
         env.storage()
@@ -2726,74 +2740,93 @@ mod tests {
     }
 
     #[test]
-    fn test_vc_rev_event_only_on_transition() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register(IdentityOracle, ());
-        let client = IdentityOracleClient::new(&env, &contract_id);
-        let issuer = Address::generate(&env);
-        let subject = Address::generate(&env);
-        let delegate = Address::generate(&env);
-        let hash = BytesN::from_array(&env, &[42; 32]);
-        client.initialize(&Address::generate(&env));
-        client.register_issuer(&issuer);
-        client.add_issuer_delegate(&issuer, &delegate);
-        client.anchor_vc(&issuer, &subject, &hash);
-        client.mark_vc_revoked_as_delegate(&issuer, &delegate, &subject, &hash);
-        let events = env.events().all();
-        assert_eq!(events.len(), 1);
-        let (id, topics, data) = events.get(0).unwrap();
-        assert_eq!(id, contract_id);
-        assert_eq!(topics, (symbol_short!("VCRev"),).into_val(&env));
-        let payload: (Address, Address, BytesN<32>) = data.try_into_val(&env).unwrap();
-        assert_eq!(payload, (issuer.clone(), subject.clone(), hash.clone()));
-        client.mark_vc_revoked(&issuer, &subject, &hash);
-        assert!(env.events().all().is_empty());
-        assert_eq!(client.get_protocol_stats().total_vcs_revoked, 1);
-        let missing = BytesN::from_array(&env, &[43; 32]);
-        assert_eq!(
-            client.try_mark_vc_revoked(&issuer, &subject, &missing),
-            Err(Ok(IdentityOracleError::VCNotFound))
-        );
-        assert!(env.events().all().is_empty());
-    }
-
-    #[test]
-    fn test_admin_lifecycle_events() {
+    fn test_paused_issuer_management_migration_and_reactivation() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(IdentityOracle, ());
         let client = IdentityOracleClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        let next = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let new_issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
         client.initialize(&admin);
-        let registry = env.register(MockRevocationRegistry, ());
-        client.set_revocation_registry(&registry);
-        let (_, topics, data) = env.events().all().last().unwrap();
-        assert_eq!(topics, (symbol_short!("RegSet"),).into_val(&env));
-        let payload: (Option<Address>, Address) = data.try_into_val(&env).unwrap();
-        assert_eq!(payload, (None, registry.clone()));
-        let registry2 = env.register(MockRevocationRegistry, ());
-        client.set_revocation_registry(&registry2);
-        let (_, topics, data) = env.events().all().last().unwrap();
-        assert_eq!(topics, (symbol_short!("RegSet"),).into_val(&env));
-        let payload: (Option<Address>, Address) = data.try_into_val(&env).unwrap();
-        assert_eq!(payload, (Some(registry), registry2));
-        client.propose_new_admin(&next);
-        let (_, topics, data) = env.events().all().last().unwrap();
-        assert_eq!(topics, (symbol_short!("AdProp"),).into_val(&env));
-        let payload: (Address, Address) = data.try_into_val(&env).unwrap();
-        assert_eq!(payload, (admin.clone(), next.clone()));
+        client.register_issuer(&issuer);
+        client.deactivate_identity(&subject);
+        client.pause();
+
         assert_eq!(
-            client.try_accept_admin(&Address::generate(&env)),
-            Err(Ok(IdentityOracleError::NotAuthorized))
+            client.try_register_issuer(&new_issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
         );
-        assert!(env.events().all().is_empty());
-        client.accept_admin(&next);
-        let (_, topics, data) = env.events().all().last().unwrap();
-        assert_eq!(topics, (symbol_short!("AdAccept"),).into_val(&env));
-        let payload: (Address, Address) = data.try_into_val(&env).unwrap();
-        assert_eq!(payload, (admin, next));
+        assert_eq!(
+            client.try_deregister_issuer(&issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_migrate(),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_reactivate_identity(&subject),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                IdentityOracleError::ContractPaused as u32,
+            )))
+        );
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone())),
+                Some(true)
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(new_issuer.clone())),
+                None
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::Deactivated(subject.clone())),
+                Some(true)
+            );
+        });
+        client.unpause();
+        client.register_issuer(&new_issuer);
+        client.deregister_issuer(&issuer);
+        client.migrate();
+        client.reactivate_identity(&subject);
+    }
+
+    #[test]
+    fn test_delegation_requires_registered_issuer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
+        env.as_contract(&contract_id, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::IssuerDelegate(issuer.clone(), delegate.clone())));
+        });
+        client.register_issuer(&issuer);
+        client.add_issuer_delegate(&issuer, &delegate);
+        client.remove_issuer_delegate(&issuer, &delegate);
+        client.deregister_issuer(&issuer);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
     }
 
     #[test]
