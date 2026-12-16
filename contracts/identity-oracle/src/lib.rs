@@ -1619,6 +1619,14 @@ impl IdentityOracle {
         result
     }
 
+    /// Return whether an issuer is currently trusted to issue credentials.
+    pub fn is_trusted_issuer(env: Env, issuer: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TrustedIssuer(issuer))
+            .unwrap_or(false)
+    }
+
     /// Returns the currently registered (non-deregistered) trusted issuers, bounded to the first page.
     ///
     /// Deprecated: Prefer `get_issuers_paginated` to avoid unbounded return vectors

@@ -54,6 +54,28 @@ fn exit_guard(env: &Env) {
         .remove(&RevocationKey::ReentrancyLock);
 }
 
+/// Enforce the linked oracle's trust decision before claiming any hash.
+/// Standalone deployments retain their legacy issuer-auth-only behavior.
+fn ensure_trusted_issuer(env: &Env, issuer: &Address) -> Result<(), RevocationRegistryError> {
+    if let Some(oracle) = env
+        .storage()
+        .instance()
+        .get::<_, Address>(&RevocationKey::IdentityOracleId)
+    {
+        enter_guard(env)?;
+        let result = env.try_invoke_contract::<bool, soroban_sdk::InvokeError>(
+            &oracle,
+            &Symbol::new(env, "is_trusted_issuer"),
+            soroban_sdk::vec![env, issuer.clone().into_val(env)],
+        );
+        exit_guard(env);
+        if !matches!(result, Ok(Ok(true))) {
+            return Err(RevocationRegistryError::NotAuthorized);
+        }
+    }
+    Ok(())
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum RevocationRegistryError {
@@ -170,6 +192,9 @@ pub struct RevocationRegistry;
 
 #[contractimpl]
 impl RevocationRegistry {
+    /// Initialize the registry. Production deployments must link an updated
+    /// identity oracle with `set_identity_oracle` before accepting revocations.
+    /// Without that link, any signing issuer can claim an unregistered hash.
     pub fn initialize(env: Env, admin: Address) -> Result<(), RevocationRegistryError> {
         if env.storage().instance().has(&RevocationKey::Admin) {
             return Err(RevocationRegistryError::AlreadyInitialized);
@@ -276,6 +301,8 @@ impl RevocationRegistry {
         Ok(())
     }
 
+    /// Link an identity oracle implementing `is_trusted_issuer`. Thereafter,
+    /// issuer trust checks fail closed if the oracle is unavailable or incompatible.
     pub fn set_identity_oracle(
         env: Env,
         identity_oracle_id: Address,
@@ -361,6 +388,7 @@ impl RevocationRegistry {
         }
         ensure_not_paused(&env)?;
         issuer.require_auth();
+        ensure_trusted_issuer(&env, &issuer)?;
 
         let registered: Option<Address> = env
             .storage()
@@ -524,6 +552,8 @@ impl RevocationRegistry {
         if vc_hashes.len() > batch_limit {
             return Err(RevocationRegistryError::BatchTooLarge);
         }
+
+        ensure_trusted_issuer(&env, &issuer)?;
 
         let count_key = RevocationKey::IssuerRevokedCount(issuer.clone());
         let mut count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
@@ -706,6 +736,29 @@ mod tests {
         let event_identity_oracle_id: Address =
             data.try_into_val(&env).expect("data should be an Address");
         assert_eq!(event_identity_oracle_id, identity_oracle_id);
+    }
+
+    #[test]
+    fn linked_invalid_oracle_fails_closed_for_both_revocation_paths() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &contract_id);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[11; 32]);
+        client.initialize(&Address::generate(&env));
+        client.set_identity_oracle(&Address::generate(&env));
+        assert_eq!(
+            client.try_revoke_with_reason(&issuer, &subject, &hash, &0),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert_eq!(
+            client.try_batch_revoke(&issuer, &soroban_sdk::vec![&env, hash.clone()]),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert!(!client.is_revoked(&hash));
+        assert_eq!(client.get_revocation_record(&hash), None);
     }
 
     #[test]
