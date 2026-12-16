@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `revocation-registry`: require current identity-oracle issuer trust for single and batch revocations when linked, failing closed if the oracle cannot answer (#1342)
+
 - `governance`: prevent proposal execution while credit-oracle weights are under an active timelock; allow execution after the timelock expires (#1169)
 - SDK: restore the missing `IssuerTier` result type used by `listIssuerTiers` (#1071).
 - CLI: restore missing issuer-tier formatting helpers for `get`, `list`, and `set` commands (#1071).

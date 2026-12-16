@@ -31,6 +31,12 @@ The deployment script (`scripts/deploy.sh`) now strictly enforces the deployment
 6. **Call `set_identity_oracle` on CreditOracle** — Passes the deployed IdentityOracle contract address to enable live cross-contract VC count lookups.
 7. **Verify Deployment** — Automatically runs `scripts/verify-deployment.sh` to confirm proper network links.
 
+### Revocation issuer authorization
+
+Before accepting production revocations, link the revocation registry to an updated identity oracle via `set_identity_oracle` (the identity oracle's `set_revocation_registry` also performs this wiring). Register each authorized issuer in the identity oracle. Both single and batch revocations then require the issuer to sign and to be currently trusted; an unavailable or incompatible oracle causes the authorization check to fail closed. Upgrade the identity oracle to a version exposing `is_trusted_issuer` before upgrading the registry.
+
+For compatibility, an unlinked registry still accepts a signed revocation from any address, which can claim an unregistered hash; do not use that mode in production. Trust is not proof that a particular issuer owns a hash: batch revocation does not consult the subject's anchored credential, so even a trusted issuer can claim another issuer's unregistered hash. Restrict trusted issuers accordingly until hash ownership is independently verified.
+
 ### Failure modes when registry is missing
 
 | Scenario | Behavior | Severity |

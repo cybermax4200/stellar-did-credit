@@ -7,7 +7,9 @@ mod tests {
     };
     use governance::{Governance, GovernanceClient, GovernanceError};
     use identity_oracle::{IdentityOracle, IdentityOracleClient, IdentityOracleError};
-    use revocation_registry::{RevocationReason, RevocationRegistry, RevocationRegistryClient};
+    use revocation_registry::{
+        RevocationReason, RevocationRegistry, RevocationRegistryClient, RevocationRegistryError,
+    };
     use soroban_sdk::{
         contract, contractimpl, symbol_short,
         testutils::{Address as _, Events, Ledger as _},
@@ -704,6 +706,62 @@ mod tests {
             result,
             Err(Ok(IdentityOracleError::InvalidRevocationRegistry))
         );
+    }
+
+    #[test]
+    fn test_linked_registry_rejects_untrusted_hash_claims() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let identity_id = env.register(IdentityOracle, ());
+        let registry_id = env.register(RevocationRegistry, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let registry = RevocationRegistryClient::new(&env, &registry_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let single_hash = BytesN::from_array(&env, &[31; 32]);
+        let batch_hash = BytesN::from_array(&env, &[32; 32]);
+        let batch = soroban_sdk::vec![&env, batch_hash.clone()];
+        identity.initialize(&admin);
+        registry.initialize(&admin);
+        registry.set_identity_oracle(&identity_id);
+        identity.register_issuer(&issuer);
+        assert!(identity.is_trusted_issuer(&issuer));
+        assert!(!identity.is_trusted_issuer(&attacker));
+        identity.anchor_vc(&issuer, &subject, &single_hash);
+
+        assert_eq!(
+            registry.try_revoke_with_reason(&attacker, &subject, &single_hash, &1),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert_eq!(
+            registry.try_batch_revoke(&attacker, &batch),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert!(!registry.is_revoked(&single_hash));
+        assert!(!registry.is_revoked(&batch_hash));
+        assert_eq!(registry.get_revocation_record(&single_hash), None);
+        assert_eq!(registry.get_revocation_record(&batch_hash), None);
+        assert_eq!(registry.get_revocation_count(&attacker), 0);
+        registry.revoke_with_reason(&issuer, &subject, &single_hash, &1);
+        registry.batch_revoke(&issuer, &batch);
+        assert_eq!(
+            registry.get_revocation_record(&single_hash),
+            Some(issuer.clone())
+        );
+        assert_eq!(
+            registry.get_revocation_record(&batch_hash),
+            Some(issuer.clone())
+        );
+        identity.deregister_issuer(&issuer);
+        assert!(!identity.is_trusted_issuer(&issuer));
+        let another_hash = BytesN::from_array(&env, &[33; 32]);
+        assert_eq!(
+            registry.try_batch_revoke(&issuer, &soroban_sdk::vec![&env, another_hash.clone()]),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert!(!registry.is_revoked(&another_hash));
     }
 
     #[test]
