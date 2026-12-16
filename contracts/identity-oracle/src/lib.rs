@@ -122,6 +122,8 @@ pub enum IdentityOracleError {
     IssuerDelegateAlreadyExists = 14,
     /// The issuer delegate is not currently authorized.
     IssuerDelegateNotFound = 15,
+    /// The credential subject has deactivated their identity.
+    SubjectDeactivated = 16,
 }
 
 /// Maximum number of active (non-revoked) VCs a subject can have anchored.
@@ -301,6 +303,10 @@ fn anchor_vc_core(
         .unwrap_or(false);
     if !is_trusted {
         return Err(IdentityOracleError::IssuerNotRegistered);
+    }
+
+    if IdentityOracle::is_deactivated(env.clone(), subject.clone()) {
+        return Err(IdentityOracleError::SubjectDeactivated);
     }
 
     let key = DataKey::VCAnchors(subject.clone());
@@ -1444,6 +1450,9 @@ impl IdentityOracle {
     /// that has not been revoked, and `false` when no matching active record
     /// exists. This function is read-only and does not require authentication.
     pub fn verify_vc(env: Env, subject: Address, vc_hash: BytesN<32>) -> bool {
+        if Self::is_deactivated(env.clone(), subject.clone()) {
+            return false;
+        }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
             .storage()
@@ -1471,6 +1480,13 @@ impl IdentityOracle {
     /// and `false` otherwise (unanchored or revoked). An empty input vector returns
     /// an empty vector. This function is read-only and does not require authentication.
     pub fn batch_verify_vc(env: Env, subject: Address, vc_hashes: Vec<BytesN<32>>) -> Vec<bool> {
+        if Self::is_deactivated(env.clone(), subject.clone()) {
+            let mut results = Vec::new(&env);
+            for _ in vc_hashes.iter() {
+                results.push_back(false);
+            }
+            return results;
+        }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
             .storage()
@@ -3750,6 +3766,78 @@ mod tests {
         assert!(client.has_credential_type(&subject, &kyc));
         client.deactivate_identity(&subject);
         assert!(!client.has_credential_type(&subject, &kyc));
+    }
+
+    #[test]
+    fn test_deactivated_subject_cannot_anchor_credentials() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[1; 32]);
+        let credential_type = Symbol::new(&env, "kyc");
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.add_issuer_delegate(&issuer, &delegate);
+        client.deactivate_identity(&subject);
+
+        let rejected = Err(Ok(IdentityOracleError::SubjectDeactivated));
+        assert_eq!(client.try_anchor_vc(&issuer, &subject, &hash), rejected);
+        assert_eq!(
+            client.try_anchor_vc_typed(&issuer, &subject, &hash, &credential_type),
+            rejected
+        );
+        assert_eq!(
+            client.try_anchor_vc_as_delegate(&issuer, &delegate, &subject, &hash),
+            rejected
+        );
+        assert_eq!(
+            client.try_anchor_vc_typed_as_delegate(
+                &issuer, &delegate, &subject, &hash, &credential_type
+            ),
+            rejected
+        );
+        assert_eq!(client.get_total_vc_count(&subject), 0);
+        client.reactivate_identity(&subject);
+        assert!(client.try_anchor_vc(&issuer, &subject, &hash).is_ok());
+        assert!(client.verify_vc(&subject, &hash));
+    }
+
+    #[test]
+    fn test_deactivated_subject_verification_rejects_active_legacy_records() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[2; 32]);
+        let missing = BytesN::from_array(&env, &[3; 32]);
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.anchor_vc(&issuer, &subject, &hash);
+        assert!(client.verify_vc(&subject, &hash));
+
+        // Model a legacy state with a live record and a deactivated subject;
+        // the current deactivation method normally revokes existing records.
+        env.as_contract(&id, || {
+            env.storage().persistent().set(&DataKey::Deactivated(subject.clone()), &true);
+        });
+        assert!(!client.verify_vc(&subject, &hash));
+        let mut hashes = Vec::new(&env);
+        hashes.push_back(hash.clone());
+        hashes.push_back(missing);
+        hashes.push_back(hash);
+        let results = client.batch_verify_vc(&subject, &hashes);
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|value| !value));
+        let empty: Vec<BytesN<32>> = Vec::new(&env);
+        assert_eq!(client.batch_verify_vc(&subject, &empty).len(), 0);
     }
 
     #[test]
