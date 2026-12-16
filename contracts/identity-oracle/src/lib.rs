@@ -704,6 +704,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn migrate(env: Env) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         let version: u32 = env
             .storage()
@@ -769,6 +770,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn register_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -812,6 +814,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn deregister_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -874,12 +877,25 @@ impl IdentityOracle {
     ) -> Result<(), IdentityOracleError> {
         ensure_not_paused(&env)?;
         issuer.require_auth();
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone()))
+            .unwrap_or(false)
+        {
+            return Err(IdentityOracleError::IssuerNotRegistered);
+        }
         if issuer == delegate {
             return Err(IdentityOracleError::InvalidIssuerDelegate);
         }
 
         let key = DataKey::IssuerDelegate(issuer.clone(), delegate.clone());
-        if env.storage().persistent().get::<_, bool>(&key).unwrap_or(false) {
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&key)
+            .unwrap_or(false)
+        {
             return Err(IdentityOracleError::IssuerDelegateAlreadyExists);
         }
 
@@ -905,7 +921,12 @@ impl IdentityOracle {
         issuer.require_auth();
 
         let key = DataKey::IssuerDelegate(issuer.clone(), delegate.clone());
-        if !env.storage().persistent().get::<_, bool>(&key).unwrap_or(false) {
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&key)
+            .unwrap_or(false)
+        {
             return Err(IdentityOracleError::IssuerDelegateNotFound);
         }
 
@@ -1196,6 +1217,9 @@ impl IdentityOracle {
     ///
     /// Auth: The `subject` must provide a valid signature.
     pub fn reactivate_identity(env: Env, subject: Address) {
+        if let Err(error) = ensure_not_paused(&env) {
+            soroban_sdk::panic_with_error!(&env, error);
+        }
         subject.require_auth();
 
         env.storage()
@@ -2680,6 +2704,96 @@ mod tests {
 
         client.unpause();
         assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_paused_issuer_management_migration_and_reactivation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let new_issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.deactivate_identity(&subject);
+        client.pause();
+
+        assert_eq!(
+            client.try_register_issuer(&new_issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_deregister_issuer(&issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_migrate(),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_reactivate_identity(&subject),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                IdentityOracleError::ContractPaused as u32,
+            )))
+        );
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone())),
+                Some(true)
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(new_issuer.clone())),
+                None
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::Deactivated(subject.clone())),
+                Some(true)
+            );
+        });
+        client.unpause();
+        client.register_issuer(&new_issuer);
+        client.deregister_issuer(&issuer);
+        client.migrate();
+        client.reactivate_identity(&subject);
+    }
+
+    #[test]
+    fn test_delegation_requires_registered_issuer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
+        env.as_contract(&contract_id, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::IssuerDelegate(issuer.clone(), delegate.clone())));
+        });
+        client.register_issuer(&issuer);
+        client.add_issuer_delegate(&issuer, &delegate);
+        client.remove_issuer_delegate(&issuer, &delegate);
+        client.deregister_issuer(&issuer);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
     }
 
     #[test]
