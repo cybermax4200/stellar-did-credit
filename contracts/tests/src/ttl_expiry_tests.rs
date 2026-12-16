@@ -65,7 +65,7 @@ mod tests {
         CreditOracle, CreditOracleClient, DataKey as CreditKey, ScoringWeights, TxStats,
     };
     use governance::{DataKey as GovernanceKey, Governance, GovernanceClient};
-    use identity_oracle::{IdentityOracle, IdentityOracleClient};
+    use identity_oracle::{DataKey as IdentityKey, IdentityOracle, IdentityOracleClient};
     use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
     use soroban_sdk::testutils::{Address as _, Ledger as _};
     use soroban_sdk::{Address, BytesN, Env};
@@ -164,6 +164,33 @@ mod tests {
     // -----------------------------------------------------------------
     // 1. VC anchors (identity-oracle)
     // -----------------------------------------------------------------
+
+    #[test]
+    fn test_issuer_tier_survives_beyond_default_persistent_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(IdentityOracle, ());
+        let identity = IdentityOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        identity.initialize(&admin);
+        identity.set_issuer_tier(&admin, &issuer, &175);
+
+        env.as_contract(&id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&IdentityKey::IssuerTier(issuer.clone())),
+                PERS_TTL_EXTEND,
+                "setting the tier should extend its persistent storage TTL",
+            );
+        });
+        keep_instance_alive(&env, &id);
+        advance(&env, DEFAULT_PERSISTENT_TTL + 1);
+
+        assert_eq!(identity.get_issuer_tier(&issuer), 175);
+    }
 
     fn anchor_one_vc(env: &Env) -> (Address, IdentityOracleClient<'_>, Address) {
         let id = env.register(IdentityOracle, ());
