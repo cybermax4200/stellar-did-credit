@@ -400,6 +400,43 @@
                         "key": {
                           "vec": [
                             {
+                              "symbol": "DisputeCounts"
+                            }
+                          ]
+                        },
+                        "val": {
+                          "map": [
+                            {
+                              "key": {
+                                "symbol": "accepted"
+                              },
+                              "val": {
+                                "u64": 0
+                              }
+                            },
+                            {
+                              "key": {
+                                "symbol": "pending"
+                              },
+                              "val": {
+                                "u64": 0
+                              }
+                            },
+                            {
+                              "key": {
+                                "symbol": "rejected"
+                              },
+                              "val": {
+                                "u64": 0
+                              }
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "key": {
+                          "vec": [
+                            {
                               "symbol": "StorageVersion"
                             }
                           ]
@@ -583,7 +620,7 @@
             },
             "ext": "v0"
           },
-          518400
+          1018401
         ]
       ],
       [
@@ -628,7 +665,7 @@
             },
             "ext": "v0"
           },
-          4095
+          1018401
         ]
       ],
       [
