@@ -199,6 +199,22 @@ fn set_voter_weight(env: &Env, voter: Address, weight: i128, registration: bool)
     env.events().publish((topic, voter), weight);
 }
 
+fn extend_proposal_ttl(env: &Env, proposal_id: u64) {
+    env.storage().persistent().extend_ttl(
+        &DataKey::Proposal(proposal_id),
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
+    let proposer_key = DataKey::Proposer(proposal_id);
+    if env.storage().persistent().has(&proposer_key) {
+        env.storage().persistent().extend_ttl(
+            &proposer_key,
+            PERS_TTL_THRESHOLD,
+            PERS_TTL_EXTEND,
+        );
+    }
+}
+
 #[contractimpl]
 impl Governance {
     /// Initialize the governance contract.
@@ -507,6 +523,7 @@ impl Governance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposer(id), &proposer);
+        extend_proposal_ttl(&env, id);
         env.storage()
             .instance()
             .set(&DataKey::NextProposalId, &(id + 1));
@@ -618,6 +635,7 @@ impl Governance {
 
         // Store updated proposal
         env.storage().persistent().set(&proposal_key, &proposal);
+        extend_proposal_ttl(&env, proposal_id);
 
         env.events().publish(
             (symbol_short!("Voted"), proposal_id),
@@ -698,6 +716,7 @@ impl Governance {
 
         proposal.executed = true;
         env.storage().persistent().set(&proposal_key, &proposal);
+        extend_proposal_ttl(&env, proposal_id);
 
         env.events().publish(
             (symbol_short!("PropExec"), proposal_id),
@@ -1183,6 +1202,7 @@ impl Governance {
 
         proposal.cancelled = true;
         env.storage().persistent().set(&proposal_key, &proposal);
+        extend_proposal_ttl(&env, proposal_id);
 
         env.events()
             .publish((symbol_short!("PropCanc"), proposal_id), canceller);
@@ -1241,6 +1261,7 @@ impl Governance {
 
         proposal.cancelled = true;
         env.storage().persistent().set(&proposal_key, &proposal);
+        extend_proposal_ttl(&env, proposal_id);
 
         // Stored separately so the GovernanceProposal layout stays stable for
         // proposals written before this feature was deployed.
@@ -2678,14 +2699,10 @@ mod tests {
         gov_client.register_voter(&admin, &voter, &100);
         gov_client.vote(&voter, &proposal_id, &true, &60);
 
-        // Keep the proposal alive so this test isolates voter-entry TTLs.
+        // Advance past default persistent TTL; Proposal(id) stays alive via create_proposal's TTL extension.
+        // Keep instance alive since INSTANCE_BUMP_AMOUNT (500_000) < 500_001.
         env.as_contract(&gov_id, || {
             env.storage().instance().extend_ttl(500_001, 500_001);
-            env.storage().persistent().extend_ttl(
-                &DataKey::Proposal(proposal_id),
-                PERS_TTL_THRESHOLD,
-                PERS_TTL_EXTEND,
-            );
         });
         env.ledger().with_mut(|ledger| {
             ledger.sequence_number += 500_001;
