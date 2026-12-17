@@ -56,12 +56,30 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Emitted When:** A trusted issuer anchors a new Verifiable Credential for a subject.
 - **feeder Action:** Trigger sync for `subject` (fetch new VC count, submit `set_vc_count`).
 
+#### VCRev
+
+- **Topic:** `[Symbol("VCRev")]`
+- **Data:** `(issuer: Address, subject: Address, vc_hash: BytesN<32>)`
+- **Emitted When:** A locally anchored credential transitions to revoked via the issuer or an authorized delegate. Repeated revocations do not emit this event. Identity deactivation and revocation-registry events are reported separately.
+
 #### RevocationRegistryUpdated
 
 - **Topic:** `[Symbol("RegSet")]`
-- **Data:** `(previous_registry: Address, new_registry: Address)`
+- **Data:** `(previous_registry: Option<Address>, new_registry: Address)`
 - **Emitted When:** The admin updates the revocation registry contract ID on the identity oracle.
 - **feeder Action:** None (configuration tracking). Update local cache of the revocation registry address.
+
+#### AdProp / AdAccept
+
+- **Topic:** `[Symbol("AdProp")]` or `[Symbol("AdAccept")]`
+- **Data:** `(previous_admin: Address, new_admin: Address)`
+- **Emitted When:** The current admin proposes a transfer (`AdProp`), or the proposed admin accepts it (`AdAccept`). A replacement proposal emits another `AdProp`.
+
+#### Upgrade
+
+- **Topic:** `[Symbol("Upgrade")]`
+- **Data:** `new_wasm_hash: BytesN<32>`
+- **Emitted When:** The admin successfully schedules a contract WASM upgrade.
 
 #### IssReg / IssDeReg
 
@@ -103,6 +121,24 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Data:** `identity_oracle_id: Address`
 - **Emitted When:** The admin configures the identity-oracle contract ID on the revocation registry.
 - **feeder Action:** None (configuration tracking). Update local cache of the identity-oracle address.
+
+#### BatchLim
+
+- **Topic:** `[Symbol("BatchLim")]`
+- **Data:** `(admin: Address, limit: u32)`
+- **Emitted When:** The admin successfully sets the batch revocation limit.
+
+#### AdProp / AdAccept
+
+- **Topic:** `[Symbol("AdProp")]` or `[Symbol("AdAccept")]`
+- **Data:** `(previous_admin: Address, new_admin: Address)`
+- **Emitted When:** The current admin proposes a transfer, or the proposed admin accepts it. A replacement proposal emits another `AdProp`.
+
+#### Upgrade
+
+- **Topic:** `[Symbol("Upgrade")]`
+- **Data:** `new_wasm_hash: BytesN<32>`
+- **Emitted When:** The admin successfully schedules a contract WASM upgrade.
 
 ### 3. Credit Oracle Events
 

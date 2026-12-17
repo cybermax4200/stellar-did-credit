@@ -36,6 +36,37 @@ pub struct ProtocolMetrics {
     pub total_repayments_count: u64,
 }
 
+/// Single backing store for the aggregate protocol counters.
+///
+/// `ProtocolStats` and `ProtocolMetrics` duplicated two counters
+/// (`total_subjects_scored`/`total_borrowers` and
+/// `total_repayments_recorded`/`total_repayments_count`) across two instance
+/// entries, so every score/repayment paid two counter writes that could
+/// drift apart. Both public getters now derive their view from this one
+/// struct; the legacy entries are merged into it by `migrate()`.
+#[contracttype]
+#[derive(Clone, Default, Debug, Eq, PartialEq)]
+pub struct ProtocolCounters {
+    /// Total number of unique subjects that have had a credit score computed.
+    pub total_subjects_scored: u64,
+    /// Total cumulative transaction volume scored across all unique borrowers.
+    pub total_volume_scored: i128,
+    /// Total number of repayment events recorded across all subjects.
+    pub total_repayments_recorded: u64,
+}
+
+/// Aggregate dispute counts, stored independently from individual records.
+#[contracttype]
+#[derive(Clone, Default, Debug, Eq, PartialEq)]
+pub struct DisputeStats {
+    /// Number of disputes awaiting resolution or expiration.
+    pub pending: u64,
+    /// Cumulative number of accepted disputes.
+    pub accepted: u64,
+    /// Cumulative number of rejected disputes.
+    pub rejected: u64,
+}
+
 /// Storage keys for the credit oracle contract
 #[contracttype]
 pub enum DataKey {
@@ -47,7 +78,11 @@ pub enum DataKey {
     StorageVersion,
     /// Global configuration
     Config,
-    /// Registered weight for a VC credential type (default 100 when unset)
+    /// Registered weight for a VC credential type (default 100 when unset).
+    /// Stored in persistent storage so registering many credential types
+    /// does not bloat the instance entry loaded on every invocation.
+    /// Pre-v3 deployments hold these in instance storage; reads fall back
+    /// to the legacy location and write paths promote entries on access.
     VcWeight(CredentialType),
     /// Whether the given address is a *currently* trusted transaction-stats
     /// feeder. Present and `true` while registered; present and `false` once
@@ -78,10 +113,17 @@ pub enum DataKey {
     IdentityOracleId,
     /// Number of ledgers to wait before recomputing score
     ComputeCooldownLedgers,
-    /// Aggregate protocol-level counters
+    /// Legacy aggregate protocol-level counters. Superseded by
+    /// `ProtocolCounters`; retained only so `migrate()` can merge pre-v3
+    /// state. Never written by current code and removed by migration.
     ProtocolStats,
-    /// Protocol-wide aggregate metrics (total volume scored, total borrowers, repayments count)
+    /// Legacy protocol-wide aggregate metrics. Superseded by
+    /// `ProtocolCounters`; retained only so `migrate()` can merge pre-v3
+    /// state. Never written by current code and removed by migration.
     ProtocolMetrics,
+    /// Single backing store for the aggregate protocol counters backing
+    /// both `get_protocol_stats` and `get_protocol_metrics`.
+    ProtocolCounters,
     /// Append-only index of every address ever registered as a trusted
     /// feeder. Entries are never removed on deregistration (that would
     /// require an O(n) rewrite on every `deregister_feeder` call) â€” a
@@ -103,6 +145,10 @@ pub enum DataKey {
     DisputeTimeoutLedgers,
     /// Escrowed bond paid for a specific pending dispute
     DisputeBond(Address, Symbol),
+    /// Forfeited dispute bonds per token (bond tokens locked in the contract
+    /// when a dispute is rejected). Withdrawable only by the admin via
+    /// `withdraw_forfeited_bonds`. Keyed by token address.
+    ForfeitedBonds(Address),
     /// Bond amount (in `DisputeBondToken`) required to file a dispute.
     /// Zero (the default) disables bonds.
     DisputeBondAmount,
@@ -124,6 +170,8 @@ pub enum DataKey {
     /// Written by `accept_admin` when the accepting address is a contract and
     /// removed when an account address accepts. Read via `get_governance`.
     GovernanceId,
+    /// Aggregate dispute status counters
+    DisputeCounts,
 }
 
 /// Basis-point denominator: 10_000 bps == 1.00x multiplier.
@@ -313,6 +361,17 @@ fn validate_identity_oracle_ref(env: &Env, identity_oracle_id: &Address) -> bool
     )
 }
 
+/// Whether a score recorded at `last_updated` is older than `max_age_seconds`
+/// at time `now` (both Unix seconds).
+///
+/// A score is expired only when its age is **strictly greater** than
+/// `max_age_seconds`: a score exactly `max_age_seconds` old is still valid.
+/// A `last_updated` in the future (clock skew) counts as age 0, never as
+/// expired.
+pub(crate) fn is_age_expired(last_updated: u64, now: u64, max_age_seconds: u64) -> bool {
+    now.saturating_sub(last_updated) > max_age_seconds
+}
+
 /// Credit score record with metadata
 #[contracttype]
 #[derive(Clone)]
@@ -431,8 +490,7 @@ pub enum DisputeStatus {
     Resolved,
     /// Admin rejected the dispute; input deemed correct.
     Rejected,
-    /// Review timeout elapsed without an admin decision. The dispute no longer
-    /// blocks the subject from filing a new dispute for the same input.
+    /// The dispute passed its review deadline without a resolution.
     Expired,
 }
 
@@ -479,6 +537,8 @@ pub const MAX_COMPUTE_COOLDOWN_LEDGERS: u32 = 86_400;
 const PERS_TTL_THRESHOLD: u32 = 120_960;
 /// Persistent-entry TTL extension (â‰ˆ 30 days at 5 s/ledger).
 const PERS_TTL_EXTEND: u32 = 518_400;
+/// Retain disputes beyond their deadline so they can be explicitly expired.
+const DISPUTE_RECORD_TTL_LEDGERS: u32 = PERS_TTL_EXTEND * 2;
 /// Instance-storage TTL bump threshold (ledgers).
 const INSTANCE_BUMP_THRESHOLD: u32 = 5_000;
 /// Instance-storage TTL bump amount (â‰ˆ 29 days at 5 s/ledger).
@@ -508,40 +568,136 @@ pub fn is_dispute_expired(
 #[contract]
 pub struct CreditOracle;
 
-fn load_protocol_stats(env: &Env) -> ProtocolStats {
-    env.storage()
+/// Load the unified protocol counters.
+///
+/// Pre-v3 deployments that have not run `migrate()` yet have no
+/// `ProtocolCounters` entry; their legacy `ProtocolStats` /
+/// `ProtocolMetrics` entries are merged on read (taking the larger of each
+/// duplicated pair, so a drifted counter never loses recorded events) and
+/// the next counter write persists the merged value.
+fn load_protocol_counters(env: &Env) -> ProtocolCounters {
+    if let Some(counters) = env
+        .storage()
+        .instance()
+        .get::<_, ProtocolCounters>(&DataKey::ProtocolCounters)
+    {
+        return counters;
+    }
+    let stats: ProtocolStats = env
+        .storage()
         .instance()
         .get(&DataKey::ProtocolStats)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let metrics: ProtocolMetrics = env
+        .storage()
+        .instance()
+        .get(&DataKey::ProtocolMetrics)
+        .unwrap_or_default();
+    ProtocolCounters {
+        total_subjects_scored: stats.total_subjects_scored.max(metrics.total_borrowers),
+        total_volume_scored: metrics.total_volume_scored,
+        total_repayments_recorded: stats
+            .total_repayments_recorded
+            .max(metrics.total_repayments_count),
+    }
 }
 
-fn save_protocol_stats(env: &Env, stats: &ProtocolStats) {
-    env.storage().instance().set(&DataKey::ProtocolStats, stats);
+fn save_protocol_counters(env: &Env, counters: &ProtocolCounters) {
+    env.storage()
+        .instance()
+        .set(&DataKey::ProtocolCounters, counters);
+}
+
+fn load_protocol_stats(env: &Env) -> ProtocolStats {
+    let counters = load_protocol_counters(env);
+    ProtocolStats {
+        total_subjects_scored: counters.total_subjects_scored,
+        total_repayments_recorded: counters.total_repayments_recorded,
+    }
 }
 
 fn load_protocol_metrics(env: &Env) -> ProtocolMetrics {
+    let counters = load_protocol_counters(env);
+    ProtocolMetrics {
+        total_volume_scored: counters.total_volume_scored,
+        total_borrowers: counters.total_subjects_scored,
+        total_repayments_count: counters.total_repayments_recorded,
+    }
+}
+
+/// Default VC type weight (1x) for unregistered credential types.
+const DEFAULT_VC_WEIGHT: u32 = 100;
+
+/// Read a credential type's weight from persistent storage, falling back to
+/// the legacy instance-storage location on pre-v3 deployments. Instance
+/// keys cannot be enumerated, so legacy weights cannot be bulk-migrated;
+/// they are promoted lazily by [`load_vc_weight_and_promote`] on write
+/// paths and overwritten in place by `set_vc_type_weight`.
+fn load_vc_weight(env: &Env, credential_type: &CredentialType) -> u32 {
+    let key = DataKey::VcWeight(credential_type.clone());
+    if let Some(weight) = env.storage().persistent().get::<_, u32>(&key) {
+        return weight;
+    }
     env.storage()
         .instance()
-        .get(&DataKey::ProtocolMetrics)
+        .get(&key)
+        .unwrap_or(DEFAULT_VC_WEIGHT)
+}
+
+/// [`load_vc_weight`] for write paths: a legacy instance-storage entry is
+/// copied to persistent storage (with TTL extension) and removed from the
+/// instance entry, so each type migrates the first time it is scored.
+fn load_vc_weight_and_promote(env: &Env, credential_type: &CredentialType) -> u32 {
+    let key = DataKey::VcWeight(credential_type.clone());
+    if let Some(weight) = env.storage().persistent().get::<_, u32>(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        return weight;
+    }
+    match env.storage().instance().get::<_, u32>(&key) {
+        Some(weight) => {
+            env.storage().persistent().set(&key, &weight);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.storage().instance().remove(&key);
+            weight
+        }
+        None => DEFAULT_VC_WEIGHT,
+    }
+}
+
+fn load_dispute_stats(env: &Env) -> DisputeStats {
+    env.storage()
+        .instance()
+        .get(&DataKey::DisputeCounts)
         .unwrap_or_default()
 }
 
-fn save_protocol_metrics(env: &Env, metrics: &ProtocolMetrics) {
-    env.storage()
-        .instance()
-        .set(&DataKey::ProtocolMetrics, metrics);
+fn save_dispute_stats(env: &Env, stats: &DisputeStats) {
+    env.storage().instance().set(&DataKey::DisputeCounts, stats);
 }
 
-fn update_protocol_metrics_on_score(env: &Env, volume: i128) {
-    let mut metrics = load_protocol_metrics(env);
-    metrics.total_borrowers = metrics
-        .total_borrowers
+fn bump_dispute_stats_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_BUMP_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
+}
+
+/// Record a subject's first score computation in the unified counters:
+/// one subject/borrower increment plus their scored volume, in a single
+/// load/save instead of the two duplicated counter writes this replaces.
+fn record_first_score(env: &Env, volume: i128) {
+    let mut counters = load_protocol_counters(env);
+    counters.total_subjects_scored = counters
+        .total_subjects_scored
         .checked_add(1)
-        .expect("total_borrowers overflow");
+        .expect("total_subjects_scored overflow");
     if volume > 0 {
-        metrics.total_volume_scored = metrics.total_volume_scored.saturating_add(volume);
+        counters.total_volume_scored = counters.total_volume_scored.saturating_add(volume);
     }
-    save_protocol_metrics(env, &metrics);
+    save_protocol_counters(env, &counters);
 }
 
 fn append_score_history(env: &Env, subject: &Address, score: u32) {
@@ -611,29 +767,13 @@ fn ensure_not_paused(env: &Env) -> Result<(), CreditOracleError> {
     }
 }
 
-fn increment_subjects_scored(env: &Env) {
-    let mut stats = load_protocol_stats(env);
-    stats.total_subjects_scored = stats
-        .total_subjects_scored
-        .checked_add(1)
-        .expect("total_subjects_scored overflow");
-    save_protocol_stats(env, &stats);
-}
-
 fn increment_repayments_recorded(env: &Env, count: u64) {
-    let mut stats = load_protocol_stats(env);
-    stats.total_repayments_recorded = stats
+    let mut counters = load_protocol_counters(env);
+    counters.total_repayments_recorded = counters
         .total_repayments_recorded
         .checked_add(count)
         .expect("total_repayments_recorded overflow");
-    save_protocol_stats(env, &stats);
-
-    let mut metrics = load_protocol_metrics(env);
-    metrics.total_repayments_count = metrics
-        .total_repayments_count
-        .checked_add(count)
-        .expect("total_repayments_count overflow");
-    save_protocol_metrics(env, &metrics);
+    save_protocol_counters(env, &counters);
 }
 
 fn apply_repayment(env: &Env, entry: &RepaymentEntry, storage_version: u32) {
@@ -698,10 +838,11 @@ impl CreditOracle {
             &DataKey::ComputeCooldownLedgers,
             &DEFAULT_COMPUTE_COOLDOWN_LEDGERS,
         );
-        // New deployments start at storage layout V2 â€” no migration needed.
+        // New deployments start at storage layout V3 â€” no migration needed.
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &2u32);
+            .set(&DataKey::StorageVersion, &3u32);
+        save_dispute_stats(&env, &DisputeStats::default());
         // Keep the instance entry (Admin, Config, singletons) from archiving
         // after the default instance TTL window.
         env.storage()
@@ -1141,12 +1282,16 @@ impl CreditOracle {
         Ok(())
     }
 
-    /// Migrate stored repayment records from V1 (2-field) to V2 (3-field) layout.
+    /// Migrate stored state to the latest layout.
     ///
     /// Call this once after upgrading the contract WASM. Pass every subject
-    /// whose repayment history must be preserved. After all subjects are
-    /// converted the contract bumps `StorageVersion` to `2` so future reads
-    /// and writes use the new layout automatically.
+    /// whose V1 (2-field) repayment history must be converted to the V2
+    /// (3-field) layout. The v3 step additionally merges the legacy
+    /// `ProtocolStats` / `ProtocolMetrics` counters into the unified
+    /// `ProtocolCounters` entry and removes the legacy entries.
+    /// `VcWeight` entries move from instance to persistent storage lazily
+    /// (instance keys cannot be enumerated): reads fall back to the legacy
+    /// location and write paths promote each type on first access.
     ///
     /// **Authentication:** only the current admin may call this function.
     pub fn migrate(env: Env, subjects: soroban_sdk::Vec<Address>) -> Result<(), CreditOracleError> {
@@ -1176,9 +1321,24 @@ impl CreditOracle {
                     .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
             }
         }
-        env.storage()
+
+        let version: u32 = env
+            .storage()
             .instance()
-            .set(&DataKey::StorageVersion, &2u32);
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(1);
+        if version < 3 {
+            // Persist the merged counters (load merges the legacy pair when
+            // no unified entry exists yet), then drop the legacy entries so
+            // the duplicated writes cannot resume.
+            let counters = load_protocol_counters(&env);
+            save_protocol_counters(&env, &counters);
+            env.storage().instance().remove(&DataKey::ProtocolStats);
+            env.storage().instance().remove(&DataKey::ProtocolMetrics);
+            env.storage()
+                .instance()
+                .set(&DataKey::StorageVersion, &3u32);
+        }
         Ok(())
     }
 
@@ -1235,9 +1395,14 @@ impl CreditOracle {
             return Err(CreditOracleError::NotAuthorized);
         }
         admin.require_auth();
+        let key = DataKey::VcWeight(type_name.clone());
+        env.storage().persistent().set(&key, &weight);
         env.storage()
-            .instance()
-            .set(&DataKey::VcWeight(type_name.clone()), &weight);
+            .persistent()
+            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        // Drop any legacy instance-storage entry for this type so the
+        // instance entry stops carrying per-type weights.
+        env.storage().instance().remove(&key);
         env.events()
             .publish((symbol_short!("VcWtSet"),), (type_name, weight));
         Ok(())
@@ -1245,10 +1410,7 @@ impl CreditOracle {
 
     /// Return the registered weight for a credential type (default 100).
     pub fn get_vc_type_weight(env: Env, type_name: Symbol) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::VcWeight(type_name))
-            .unwrap_or(100u32)
+        load_vc_weight(&env, &type_name)
     }
 
     /// Configure VC recency decay for the score's VC component (issue #530).
@@ -1473,18 +1635,9 @@ impl CreditOracle {
             );
 
             for record in identity_vcs.iter() {
-                let is_verified = env.invoke_contract::<bool>(
-                    &identity_oracle_id,
-                    &Symbol::new(&env, "verify_vc"),
-                    soroban_sdk::vec![
-                        &env,
-                        subject.clone().into_val(&env),
-                        record.vc_hash.clone().into_val(&env)
-                    ],
-                );
-                if !is_verified {
-                    continue;
-                }
+                // Issue #1325: `get_vc_details` already returns only active,
+                // non-revoked VCs, so the per-VC `verify_vc` cross-contract call
+                // is redundant and removed here.
                 vc_count += 1;
                 let vc_type = IdentityOracleClient::get_vc_credential_type(
                     &env,
@@ -1492,11 +1645,7 @@ impl CreditOracle {
                     &subject,
                     &record.vc_hash,
                 );
-                let weight = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::VcWeight(vc_type.clone()))
-                    .unwrap_or(100u32);
+                let weight = load_vc_weight_and_promote(&env, &vc_type);
                 let mut points = 20u32.saturating_mul(weight) / 100;
                 // Issue #530: decay this credential by its age. `anchored_at` is
                 // only reachable on this cross-contract path, which is why decay
@@ -1526,12 +1675,8 @@ impl CreditOracle {
                 vc_count = vc_list.len();
                 for entry in vc_list.iter() {
                     let weight = match entry.vc_type {
-                        Some(ref t) => env
-                            .storage()
-                            .instance()
-                            .get(&DataKey::VcWeight(t.clone()))
-                            .unwrap_or(100u32),
-                        None => 100u32,
+                        Some(ref t) => load_vc_weight_and_promote(&env, t),
+                        None => DEFAULT_VC_WEIGHT,
                     };
                     vc_points = vc_points.saturating_add(20u32.saturating_mul(weight) / 100);
                 }
@@ -1600,8 +1745,7 @@ impl CreditOracle {
 
         if needs_write {
             if is_first_computation {
-                increment_subjects_scored(&env);
-                update_protocol_metrics_on_score(&env, tx_stats.volume_30d);
+                record_first_score(&env, tx_stats.volume_30d);
             }
             let score_key = DataKey::Score(subject.clone());
             env.storage().persistent().set(
@@ -1697,6 +1841,33 @@ impl CreditOracle {
                 }
                 record
             })
+    }
+
+    /// Hard-expiry check for lenders: `true` if `subject` has no score, or the
+    /// stored score is older than `max_age_seconds`.
+    ///
+    /// Complements `get_score().stale` (a ledger-based freshness flag with a
+    /// fixed window) with a caller-chosen wall-clock limit, e.g. `90 * 86_400`
+    /// for "scores older than 90 days are invalid for loan origination".
+    ///
+    /// Age is `ledger timestamp - ScoreRecord.last_updated` in seconds. The
+    /// score expires strictly *after* `max_age_seconds`: a score exactly that
+    /// old is still fresh, and `max_age_seconds = 0` accepts only a score
+    /// written at the current ledger timestamp. Reads storage only (no
+    /// cross-contract calls) and does not mutate state.
+    pub fn is_score_expired(env: Env, subject: Address, max_age_seconds: u64) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<_, ScoreRecord>(&DataKey::Score(subject))
+        {
+            None => true,
+            Some(record) => is_age_expired(
+                record.last_updated,
+                env.ledger().timestamp(),
+                max_age_seconds,
+            ),
+        }
     }
 
     /// Return the most recent score computations for a user, oldest first.
@@ -1948,6 +2119,11 @@ impl CreditOracle {
         load_protocol_metrics(&env)
     }
 
+    /// Returns aggregate dispute counts directly from instance storage.
+    pub fn get_dispute_stats(env: Env) -> DisputeStats {
+        load_dispute_stats(&env)
+    }
+
     /// Returns all currently registered (non-deregistered) feeder addresses.
     ///
     /// `FeedersIndex` is append-only and holds every address ever
@@ -2056,12 +2232,14 @@ impl CreditOracle {
             .persistent()
             .get::<_, DisputeBondRecord>(&bond_key)
         {
+            // Checks-Effects-Interactions: remove the escrow record before
+            // transferring tokens to prevent reentrancy drain (issue #1319).
+            env.storage().persistent().remove(&bond_key);
             token::TokenClient::new(&env, &bond.token).transfer(
                 &env.current_contract_address(),
                 &bond.depositor,
                 &bond.amount,
             );
-            env.storage().persistent().remove(&bond_key);
         }
 
         record.status = DisputeStatus::Expired;
@@ -2069,6 +2247,14 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&dispute_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+
+        let mut stats = load_dispute_stats(&env);
+        stats.pending = stats
+            .pending
+            .checked_sub(1)
+            .expect("pending dispute count underflow");
+        save_dispute_stats(&env, &stats);
+        bump_dispute_stats_ttl(&env);
 
         env.events()
             .publish((symbol_short!("DsptExpr"),), (subject, input_key));
@@ -2231,7 +2417,11 @@ impl CreditOracle {
         env.storage().persistent().set(&dispute_key, &record);
         env.storage()
             .persistent()
-            .extend_ttl(&dispute_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            .extend_ttl(
+                &dispute_key,
+                PERS_TTL_THRESHOLD,
+                DISPUTE_RECORD_TTL_LEDGERS,
+            );
 
         // Maintain a per-subject index of disputed keys for `list_disputes`.
         let index_key = DataKey::DisputeIndex(subject.clone());
@@ -2269,13 +2459,21 @@ impl CreditOracle {
             env.storage().persistent().set(&bond_key, &bond);
             env.storage()
                 .persistent()
-                .extend_ttl(&bond_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+                .extend_ttl(&bond_key, PERS_TTL_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
             token::TokenClient::new(&env, &token_id).transfer(
                 &subject,
                 &env.current_contract_address(),
                 &bond_amount,
             );
         }
+
+        let mut stats = load_dispute_stats(&env);
+        stats.pending = stats
+            .pending
+            .checked_add(1)
+            .expect("pending dispute count overflow");
+        save_dispute_stats(&env, &stats);
+        bump_dispute_stats_ttl(&env);
 
         env.events()
             .publish((symbol_short!("DsptFild"),), (subject, input_key));
@@ -2335,15 +2533,49 @@ impl CreditOracle {
             .persistent()
             .get::<_, DisputeBondRecord>(&bond_key)
         {
+            // Checks-Effects-Interactions: remove the escrow record before
+            // transferring tokens to prevent reentrancy drain (issue #1319).
+            env.storage().persistent().remove(&bond_key);
             if accepted {
                 token::TokenClient::new(&env, &bond.token).transfer(
                     &env.current_contract_address(),
                     &bond.depositor,
                     &bond.amount,
                 );
+            } else {
+                // Forfeit the bond: track it per token so the admin can withdraw
+                // it later via `withdraw_forfeited_bonds` (issue #1320).
+                let forfeited_key = DataKey::ForfeitedBonds(bond.token.clone());
+                let current: i128 = env
+                    .storage()
+                    .persistent()
+                    .get(&forfeited_key)
+                    .unwrap_or(0);
+                env.storage().persistent().set(
+                    &forfeited_key,
+                    &(current.checked_add(bond.amount).expect("forfeited bonds overflow")),
+                );
             }
-            env.storage().persistent().remove(&bond_key);
         }
+
+        let mut stats = load_dispute_stats(&env);
+        stats.pending = stats
+            .pending
+            .checked_sub(1)
+            .expect("pending dispute count underflow");
+        if accepted {
+            stats.accepted = stats
+                .accepted
+                .checked_add(1)
+                .expect("accepted dispute count overflow");
+        } else {
+            stats.rejected = stats
+                .rejected
+                .checked_add(1)
+                .expect("rejected dispute count overflow");
+        }
+        save_dispute_stats(&env, &stats);
+        bump_dispute_stats_ttl(&env);
 
         if accepted {
             // DsptRslv signals feeders to re-fetch and correct the flagged input.
@@ -2353,6 +2585,62 @@ impl CreditOracle {
             env.events()
                 .publish((symbol_short!("DsptRjct"),), (subject, input_key));
         }
+        Ok(())
+    }
+
+    /// Withdraw forfeited dispute bonds from the contract treasury.
+    ///
+    /// Only the contract admin may call this. The `amount` must be positive
+    /// and must not exceed the forfeited balance for `token`. On success the
+    /// forfeited balance is decremented, the tokens are transferred to
+    /// `recipient`, and a `BondWithdrawn` event is emitted.
+    ///
+    /// Active escrowed bonds (pending disputes) can never be withdrawn through
+    /// this entrypoint; only bonds already forfeited by a rejected dispute are
+    /// eligible (issue #1320).
+    pub fn withdraw_forfeited_bonds(
+        env: Env,
+        admin: Address,
+        token: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<(), CreditOracleError> {
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != stored_admin {
+            return Err(CreditOracleError::NotAuthorized);
+        }
+        admin.require_auth();
+        if amount <= 0 {
+            return Err(CreditOracleError::ForfeitedBondAmountInvalid);
+        }
+        let forfeited_key = DataKey::ForfeitedBonds(token.clone());
+        let current: i128 = env
+            .storage()
+            .persistent()
+            .get(&forfeited_key)
+            .unwrap_or(0);
+        if amount > current {
+            return Err(CreditOracleError::ForfeitedBondsInsufficient);
+        }
+        let remaining = current.checked_sub(amount).expect("subtraction checked above");
+        if remaining == 0 {
+            env.storage().persistent().remove(&forfeited_key);
+        } else {
+            env.storage().persistent().set(&forfeited_key, &remaining);
+        }
+        token::TokenClient::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &amount,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "BondWithdrawn"),),
+            (token, recipient, amount),
+        );
         Ok(())
     }
 
@@ -4141,6 +4429,137 @@ mod tests {
     }
 
     #[test]
+    fn test_is_score_expired_unscored_subject_is_expired() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+
+        let subject = Address::generate(&env);
+        assert!(client.is_score_expired(&subject, &0));
+        assert!(client.is_score_expired(&subject, &(90 * 86_400)));
+        assert!(client.is_score_expired(&subject, &u64::MAX));
+    }
+
+    #[test]
+    fn test_is_score_expired_fresh_and_stale_scores() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+        let subject = Address::generate(&env);
+
+        env.ledger().set_timestamp(1_000_000);
+        client.compute_score(&subject);
+        let written = client.get_score(&subject).unwrap().last_updated;
+        assert_eq!(written, 1_000_000);
+
+        let ninety_days: u64 = 90 * 86_400;
+        // Just written: fresh.
+        assert!(!client.is_score_expired(&subject, &ninety_days));
+
+        // 89 days later: still fresh under a 90-day limit.
+        env.ledger().set_timestamp(written + 89 * 86_400);
+        assert!(!client.is_score_expired(&subject, &ninety_days));
+
+        // 91 days later: expired.
+        env.ledger().set_timestamp(written + 91 * 86_400);
+        assert!(client.is_score_expired(&subject, &ninety_days));
+        // ...but still fresh under a more lenient 120-day limit.
+        assert!(!client.is_score_expired(&subject, &(120 * 86_400)));
+    }
+
+    #[test]
+    fn test_is_score_expired_timestamp_boundaries() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+        let subject = Address::generate(&env);
+
+        env.ledger().set_timestamp(5_000);
+        client.compute_score(&subject);
+        let max_age: u64 = 3_600;
+
+        // age == max_age - 1  -> fresh
+        env.ledger().set_timestamp(5_000 + max_age - 1);
+        assert!(!client.is_score_expired(&subject, &max_age));
+        // age == max_age      -> still fresh (expires strictly after)
+        env.ledger().set_timestamp(5_000 + max_age);
+        assert!(!client.is_score_expired(&subject, &max_age));
+        // age == max_age + 1  -> expired
+        env.ledger().set_timestamp(5_000 + max_age + 1);
+        assert!(client.is_score_expired(&subject, &max_age));
+    }
+
+    #[test]
+    fn test_is_score_expired_zero_max_age_and_clock_skew() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+        let subject = Address::generate(&env);
+
+        env.ledger().set_timestamp(10_000);
+        client.compute_score(&subject);
+
+        // Same timestamp: age 0 is not > 0.
+        assert!(!client.is_score_expired(&subject, &0));
+        // One second later with max_age 0: expired.
+        env.ledger().set_timestamp(10_001);
+        assert!(client.is_score_expired(&subject, &0));
+
+        // Ledger clock behind the record (skew): age saturates to 0, not expired.
+        env.ledger().set_timestamp(9_000);
+        assert!(!client.is_score_expired(&subject, &0));
+
+        // u64::MAX max age never expires a recorded score.
+        env.ledger().set_timestamp(u64::MAX);
+        assert!(!client.is_score_expired(&subject, &u64::MAX));
+    }
+
+    #[test]
+    fn test_is_score_expired_resets_after_recompute_and_is_per_subject() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+
+        env.ledger().set_timestamp(1_000);
+        client.compute_score(&alice);
+
+        // Alice's score ages out; Bob was never scored.
+        env.ledger().set_timestamp(1_000 + 500);
+        assert!(client.is_score_expired(&alice, &100));
+        assert!(client.is_score_expired(&bob, &u64::MAX));
+
+        // Change an input so the recompute actually writes a new record.
+        let feeder = Address::generate(&env);
+        client.register_feeder(&admin, &feeder);
+        client.anchor_vc(
+            &feeder,
+            &alice,
+            &BytesN::from_array(&env, &[7u8; 32]),
+            &None,
+        );
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 1);
+        client.compute_score(&alice);
+
+        // Fresh again, and Bob is unaffected.
+        assert!(!client.is_score_expired(&alice, &100));
+        assert!(client.is_score_expired(&bob, &100));
+    }
+
+    #[test]
     fn test_compute_score_skips_write_when_inputs_unchanged() {
         let env = Env::default();
         env.mock_all_auths();
@@ -5103,6 +5522,153 @@ mod tests {
 
         let record = client.get_score(&user).unwrap();
         assert_eq!(record.vc_count, 4);
+    }
+
+    #[test]
+    fn test_vc_weight_stored_in_persistent_with_ttl() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let premium = Symbol::new(&env, "premium");
+        client.set_vc_type_weight(&admin, &premium, &200);
+        assert_eq!(client.get_vc_type_weight(&premium), 200);
+        assert_eq!(
+            client.get_vc_type_weight(&Symbol::new(&env, "unregistered")),
+            100
+        );
+
+        env.as_contract(&contract_id, || {
+            let key = DataKey::VcWeight(premium.clone());
+            assert_eq!(
+                env.storage().persistent().get::<_, u32>(&key),
+                Some(200),
+                "weight must live in persistent storage",
+            );
+            assert_eq!(
+                env.storage().persistent().get_ttl(&key),
+                PERS_TTL_EXTEND,
+                "weight entry must carry the extended TTL",
+            );
+            assert!(
+                !env.storage().instance().has(&key),
+                "weight must not bloat the instance entry",
+            );
+        });
+    }
+
+    #[test]
+    fn test_legacy_instance_vc_weight_promoted_on_score() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        // Seed a pre-v3 weight directly in instance storage.
+        let premium = Symbol::new(&env, "premium");
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::VcWeight(premium.clone()), &200u32);
+        });
+        // Read path falls back to the legacy location.
+        assert_eq!(client.get_vc_type_weight(&premium), 200);
+
+        let vc = BytesN::from_array(&env, &[9u8; 32]);
+        client.anchor_vc(&feeder, &user, &vc, &Some(premium.clone()));
+
+        // Scoring uses the legacy weight (200 * 20 / 100 = 40 VC points)...
+        let score = client.compute_score(&user);
+        let expected = compute_score_pure(40, 0, 0, 0, 0, 0, 40, 30, 30, MIN_SCORE);
+        assert_eq!(score, expected);
+
+        // ...and promotes the entry to persistent storage.
+        env.as_contract(&contract_id, || {
+            let key = DataKey::VcWeight(premium.clone());
+            assert_eq!(env.storage().persistent().get::<_, u32>(&key), Some(200));
+            assert!(!env.storage().instance().has(&key));
+        });
+        assert_eq!(client.get_vc_type_weight(&premium), 200);
+    }
+
+    #[test]
+    fn test_migrate_merges_legacy_protocol_counters() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Seed pre-v3 duplicated counters, slightly drifted, at version 2.
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(
+                &DataKey::ProtocolStats,
+                &ProtocolStats {
+                    total_subjects_scored: 5,
+                    total_repayments_recorded: 7,
+                },
+            );
+            env.storage().instance().set(
+                &DataKey::ProtocolMetrics,
+                &ProtocolMetrics {
+                    total_volume_scored: 1_000,
+                    total_borrowers: 6,
+                    total_repayments_count: 7,
+                },
+            );
+            env.storage()
+                .instance()
+                .set(&DataKey::StorageVersion, &2u32);
+        });
+
+        // Getters already agree before migration via the merge-on-read.
+        assert_eq!(client.get_protocol_stats().total_subjects_scored, 6);
+        assert_eq!(client.get_protocol_metrics().total_borrowers, 6);
+
+        client.migrate(&Vec::new(&env));
+
+        let stats = client.get_protocol_stats();
+        assert_eq!(stats.total_subjects_scored, 6);
+        assert_eq!(stats.total_repayments_recorded, 7);
+        let metrics = client.get_protocol_metrics();
+        assert_eq!(metrics.total_borrowers, 6);
+        assert_eq!(metrics.total_volume_scored, 1_000);
+        assert_eq!(metrics.total_repayments_count, 7);
+
+        env.as_contract(&contract_id, || {
+            assert!(!env.storage().instance().has(&DataKey::ProtocolStats));
+            assert!(!env.storage().instance().has(&DataKey::ProtocolMetrics));
+            assert_eq!(
+                env.storage()
+                    .instance()
+                    .get::<_, u32>(&DataKey::StorageVersion),
+                Some(3)
+            );
+        });
+
+        // New activity writes only the unified counters; both views move
+        // together and migration stays idempotent.
+        let subject = Address::generate(&env);
+        client.compute_score(&subject);
+        assert_eq!(client.get_protocol_stats().total_subjects_scored, 7);
+        assert_eq!(client.get_protocol_metrics().total_borrowers, 7);
+        client.migrate(&Vec::new(&env));
+        assert_eq!(client.get_protocol_stats().total_subjects_scored, 7);
     }
 
     #[test]

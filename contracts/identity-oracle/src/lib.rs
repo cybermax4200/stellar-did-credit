@@ -116,11 +116,30 @@ pub enum IdentityOracleError {
     InvalidIssuerTier = 11,
     /// The deactivation reason exceeds the maximum allowed length.
     ReasonTooLong = 12,
+    /// The issuer cannot delegate credential management to itself.
+    InvalidIssuerDelegate = 13,
+    /// The issuer delegate is already authorized.
+    IssuerDelegateAlreadyExists = 14,
+    /// The issuer delegate is not currently authorized.
+    IssuerDelegateNotFound = 15,
+    /// The subject's anchor list has reached the maximum total number of
+    /// entries (active plus revoked) allowed.
+    TotalVCLimitReached = 16,
 }
 
 /// Maximum number of active (non-revoked) VCs a subject can have anchored.
 /// Prevents unbounded Vec growth and gas exhaustion on read paths.
 const MAX_VCS_PER_SUBJECT: u32 = 100;
+
+/// Maximum total number of VC anchor entries (active plus revoked) stored
+/// per subject. `MAX_VCS_PER_SUBJECT` alone does not bound the stored
+/// vector: repeatedly anchoring and revoking credentials keeps the active
+/// count under its cap while `VCAnchors(subject)` grows without limit, and
+/// every read path linearly scans that vector. This hard cap bounds the
+/// entry size; once reached, anchoring a new credential fails with
+/// `TotalVCLimitReached` even if some existing entries are revoked.
+/// Re-anchoring an already-anchored (hash, issuer) pair stays a no-op.
+const MAX_TOTAL_VC_ANCHORS: u32 = 200;
 
 /// Aggregate protocol-level counters stored in instance storage.
 ///
@@ -148,19 +167,28 @@ pub enum DataKey {
     PendingAdmin,
     /// Version of the storage layout.
     StorageVersion,
-    /// Append-only index of every address ever registered as a trusted
-    /// issuer. Entries are never removed on deregistration (that would
-    /// require an O(n) rewrite on every `deregister_issuer` call) â€” a
-    /// deregistered issuer's entry is left in place and its `TrustedIssuer`
-    /// flag is flipped to `false` instead. Use `list_issuers` (which filters
-    /// this index against `TrustedIssuer`) to get the currently-active set.
+    /// Legacy single-entry index of trusted issuers (`Vec<Address>`).
+    /// Superseded by the indexed `IssuerIndex` / `IssuerCount` entries;
+    /// retained only so `migrate()` can read pre-v3 state. Never written
+    /// by current code and removed by migration.
     IssuersIndex,
+    /// Trusted issuer at the given position in registration order.
+    /// Entries `0..IssuerCount` hold exactly the currently-trusted set:
+    /// `register_issuer` appends, `deregister_issuer` shifts later entries
+    /// down so ordering is preserved.
+    IssuerIndex(u32),
+    /// Number of `IssuerIndex` entries, i.e. the currently-trusted issuer
+    /// count. Absent only on pre-v3 deployments that have not run
+    /// `migrate()` yet.
+    IssuerCount,
     /// Whether the given address is a *currently* trusted credential issuer.
     /// Present and `true` while registered; present and `false` once
     /// deregistered (a tombstone, not removed) so re-registration can be
     /// told apart from first-time registration without rescanning
     /// `IssuersIndex`.
     TrustedIssuer(Address),
+    /// Whether `delegate` is authorized to manage credentials for `issuer`.
+    IssuerDelegate(Address, Address),
     /// The DID document hash anchored for the given subject address.
     DIDDocument(Address),
     /// The list of VC anchors associated with the given subject address.
@@ -207,6 +235,12 @@ pub const MAX_DEACTIVATION_REASON_LENGTH: u32 = 256;
 
 /// Maximum number of trusted issuers returned by a single paginated query.
 pub const MAX_ISSUER_PAGE_LIMIT: u32 = 50;
+
+/// Maximum number of credential hashes accepted by a single `batch_verify_vc`
+/// call. Each hash costs a linear scan of the subject's anchors plus a
+/// cross-contract revocation check, so an unbounded batch can exhaust the
+/// Soroban CPU / read-entry budget for the whole invocation.
+pub const MAX_VERIFY_BATCH_SIZE: u32 = 50;
 
 fn generic_credential_type(_env: &Env) -> CredentialType {
     symbol_short!("generic")
@@ -256,10 +290,249 @@ fn cid_starts_with(_env: &Env, s: &String, prefix: &String) -> bool {
     s_buf[..plen] == p_buf[..plen]
 }
 
+fn require_issuer_or_delegate_auth(
+    env: &Env,
+    issuer: &Address,
+    actor: &Address,
+) -> Result<(), IdentityOracleError> {
+    if actor != issuer {
+        let key = DataKey::IssuerDelegate(issuer.clone(), actor.clone());
+        let is_delegate: bool = env.storage().persistent().get(&key).unwrap_or(false);
+        if !is_delegate {
+            return Err(IdentityOracleError::NotAuthorized);
+        }
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+    }
+    actor.require_auth();
+    Ok(())
+}
+
+fn anchor_vc_core(
+    env: &Env,
+    issuer: Address,
+    actor: Address,
+    subject: Address,
+    vc_hash: BytesN<32>,
+    credential_type: Symbol,
+) -> Result<(), IdentityOracleError> {
+    ensure_not_paused(env)?;
+    require_issuer_or_delegate_auth(env, &issuer, &actor)?;
+
+    let is_trusted: bool = env
+        .storage()
+        .persistent()
+        .get(&DataKey::TrustedIssuer(issuer.clone()))
+        .unwrap_or(false);
+    if !is_trusted {
+        return Err(IdentityOracleError::IssuerNotRegistered);
+    }
+
+    if IdentityOracle::is_deactivated(env.clone(), subject.clone()) {
+        return Err(IdentityOracleError::SubjectDeactivated);
+    }
+
+    let key = DataKey::VCAnchors(subject.clone());
+    let mut anchors: Vec<IdentityVCRecord> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+
+    // Credential types are keyed by (subject, hash), so allowing another
+    // issuer to reuse a hash would overwrite the original issuer's type.
+    // Reserve the hash even after revocation to keep historical records
+    // unambiguous. Check before writing types, counts, or events.
+    for record in anchors.iter() {
+        if record.vc_hash == vc_hash {
+            return Err(IdentityOracleError::DuplicateVC);
+        }
+    }
+
+    if anchors.len() >= MAX_TOTAL_VC_ANCHORS {
+        return Err(IdentityOracleError::TotalVCLimitReached);
+    }
+
+    let active_count: u32 = anchors
+        .iter()
+        .filter(|record| !record.revoked && !is_record_revoked(env, record))
+        .count() as u32;
+    if active_count >= MAX_VCS_PER_SUBJECT {
+        return Err(IdentityOracleError::VCLimitReached);
+    }
+
+    let record = IdentityVCRecord {
+        vc_hash: vc_hash.clone(),
+        issuer: issuer.clone(),
+        anchored_at: env.ledger().timestamp(),
+        revoked: false,
+    };
+    let is_active = !is_record_revoked(env, &record);
+
+    store_credential_type(env, &subject, &vc_hash, credential_type);
+
+    anchors.push_back(record);
+    env.storage().persistent().set(&key, &anchors);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+    record_last_state_change(env, &subject);
+
+    if let Some(mut active_count) = load_active_vc_count(env, &subject) {
+        if is_active {
+            active_count = active_count
+                .checked_add(1)
+                .expect("active VC count overflow");
+        }
+        let active_key = DataKey::ActiveVCCount(subject.clone());
+        env.storage().persistent().set(&active_key, &active_count);
+        env.storage()
+            .persistent()
+            .extend_ttl(&active_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+    } else {
+        seed_active_vc_count(env, &subject);
+    }
+
+    increment_vcs_anchored(env);
+    env.events()
+        .publish((symbol_short!("VCAnch"),), (issuer, subject, vc_hash));
+    Ok(())
+}
+
+fn mark_vc_revoked_core(
+    env: &Env,
+    issuer: Address,
+    actor: Address,
+    subject: Address,
+    vc_hash: BytesN<32>,
+) -> Result<(), IdentityOracleError> {
+    ensure_not_paused(env)?;
+    require_issuer_or_delegate_auth(env, &issuer, &actor)?;
+    let key = DataKey::VCAnchors(subject.clone());
+    let anchors: Vec<IdentityVCRecord> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+
+    let mut found = false;
+    let mut transitioned_to_revoked = false;
+    let mut updated = Vec::new(env);
+    for mut record in anchors.iter() {
+        if record.vc_hash == vc_hash && record.issuer == issuer {
+            if !record.revoked {
+                transitioned_to_revoked = true;
+            }
+            record.revoked = true;
+            found = true;
+        }
+        updated.push_back(record);
+    }
+
+    if !found {
+        return Err(IdentityOracleError::VCNotFound);
+    }
+
+    env.storage().persistent().set(&key, &updated);
+    if transitioned_to_revoked {
+        record_last_state_change(env, &subject);
+        increment_vcs_revoked(env, 1);
+        env.events().publish(
+            (symbol_short!("VCRev"),),
+            (issuer.clone(), subject.clone(), vc_hash.clone()),
+        );
+        if let Some(mut active_count) = load_active_vc_count(env, &subject) {
+            active_count = active_count
+                .checked_sub(1)
+                .expect("active VC count underflow");
+            let active_key = DataKey::ActiveVCCount(subject.clone());
+            env.storage().persistent().set(&active_key, &active_count);
+            env.storage()
+                .persistent()
+                .extend_ttl(&active_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        } else {
+            seed_active_vc_count(env, &subject);
+        }
+    } else if load_active_vc_count(env, &subject).is_none() {
+        seed_active_vc_count(env, &subject);
+    }
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+    Ok(())
+}
+
 #[contract]
 pub struct IdentityOracle;
 
+/// Number of indexed issuer entries, or `None` on a pre-v3 deployment that
+/// has not run `migrate()` (or a write path that lazily migrates) yet.
+fn issuer_index_count(env: &Env) -> Option<u32> {
+    env.storage().persistent().get(&DataKey::IssuerCount)
+}
+
+/// Convert the legacy single-entry `IssuersIndex` vector into indexed
+/// `IssuerIndex` entries plus `IssuerCount`. No-op once migrated.
+///
+/// Only currently-trusted issuers are carried over, in their existing
+/// order, so `IssuerCount` is exactly the active issuer count and
+/// `get_issuer_count` stays O(1). The legacy entry is removed.
+fn migrate_issuers_index(env: &Env) {
+    if issuer_index_count(env).is_some() {
+        return;
+    }
+    let legacy: Vec<Address> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::IssuersIndex)
+        .unwrap_or(Vec::new(env));
+
+    let mut count: u32 = 0;
+    for issuer in legacy.iter() {
+        let is_trusted: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrustedIssuer(issuer.clone()))
+            .unwrap_or(false);
+        if is_trusted {
+            let key = DataKey::IssuerIndex(count);
+            env.storage().persistent().set(&key, &issuer);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            count += 1;
+        }
+    }
+    env.storage()
+        .persistent()
+        .set(&DataKey::IssuerCount, &count);
+    env.storage().persistent().extend_ttl(
+        &DataKey::IssuerCount,
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
+    env.storage().persistent().remove(&DataKey::IssuersIndex);
+}
+
+/// Currently-trusted issuers in registration order, read from the indexed
+/// entries. Falls back to filtering the legacy vector on pre-v3 deployments
+/// that have not migrated yet, so read paths stay correct in the window
+/// between a WASM upgrade and the admin calling `migrate()`.
 fn get_active_issuers(env: &Env) -> Vec<Address> {
+    if let Some(count) = issuer_index_count(env) {
+        let mut active = Vec::new(env);
+        for i in 0..count {
+            let issuer: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::IssuerIndex(i))
+                .expect("issuer index entry missing");
+            active.push_back(issuer);
+        }
+        return active;
+    }
+
     let ever_registered: Vec<Address> = env
         .storage()
         .persistent()
@@ -488,7 +761,13 @@ impl IdentityOracle {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &2u32);
+            .set(&DataKey::StorageVersion, &3u32);
+        env.storage().persistent().set(&DataKey::IssuerCount, &0u32);
+        env.storage().persistent().extend_ttl(
+            &DataKey::IssuerCount,
+            PERS_TTL_THRESHOLD,
+            PERS_TTL_EXTEND,
+        );
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -537,20 +816,27 @@ impl IdentityOracle {
 
     /// Upgrade the storage layout to the latest version.
     ///
+    /// v3 converts the legacy single-entry `IssuersIndex` vector into
+    /// indexed `IssuerIndex` entries plus `IssuerCount`. Write paths also
+    /// migrate lazily, so calling this is only required to make the O(1) /
+    /// O(limit) read paths take effect before the next issuer write.
+    ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn migrate(env: Env) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         let version: u32 = env
             .storage()
             .instance()
             .get(&DataKey::StorageVersion)
             .unwrap_or(1);
-        if version >= 2 {
+        if version >= 3 {
             return Ok(());
         }
+        migrate_issuers_index(&env);
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &2u32);
+            .set(&DataKey::StorageVersion, &3u32);
         Ok(())
     }
 
@@ -591,9 +877,13 @@ impl IdentityOracle {
             soroban_sdk::vec![&env, env.current_contract_address().into_val(&env)],
         ) {
             Ok(Ok(())) => {
+                let previous: Option<Address> =
+                    env.storage().instance().get(&DataKey::RevocationRegistryId);
                 env.storage()
                     .instance()
                     .set(&DataKey::RevocationRegistryId, &registry_id);
+                env.events()
+                    .publish((symbol_short!("RegSet"),), (previous, registry_id));
                 Ok(())
             }
             _ => Err(IdentityOracleError::InvalidRevocationRegistry),
@@ -604,6 +894,7 @@ impl IdentityOracle {
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn register_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
@@ -617,17 +908,21 @@ impl IdentityOracle {
             .unwrap_or(false);
 
         if !is_already_trusted {
-            let mut issuers: Vec<Address> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::IssuersIndex)
-                .unwrap_or(Vec::new(&env));
-            issuers.push_back(issuer.clone());
-            let index_key = DataKey::IssuersIndex;
-            env.storage().persistent().set(&index_key, &issuers);
+            migrate_issuers_index(&env);
+            let count = issuer_index_count(&env).unwrap_or(0);
+            let index_key = DataKey::IssuerIndex(count);
+            env.storage().persistent().set(&index_key, &issuer);
             env.storage()
                 .persistent()
                 .extend_ttl(&index_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.storage()
+                .persistent()
+                .set(&DataKey::IssuerCount, &(count + 1));
+            env.storage().persistent().extend_ttl(
+                &DataKey::IssuerCount,
+                PERS_TTL_THRESHOLD,
+                PERS_TTL_EXTEND,
+            );
         }
 
         env.storage().persistent().set(&issuer_key, &true);
@@ -642,59 +937,142 @@ impl IdentityOracle {
     ///
     /// Does NOT retroactively revoke existing VCs anchored by this issuer.
     ///
-    /// The issuer is tombstoned and removed from `IssuersIndex` by rebuilding
-    /// the index from the remaining trusted issuer flags.
+    /// The issuer is tombstoned and removed from the indexed issuer entries;
+    /// later entries shift down one position so registration order (and
+    /// therefore pagination) is preserved.
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn deregister_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
         require_admin(&env);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 
-        // Mark the issuer as not trusted (tombstone). We will rebuild the
-        // compact `IssuersIndex` in-memory and write it once so that the
-        // rewrite is atomic from the perspective of contract storage: either
-        // the function completes and both the tombstone + new index are
-        // written, or the call aborts and nothing is changed.
+        migrate_issuers_index(&env);
+
+        // Mark the issuer as not trusted (tombstone) so re-registration can
+        // be told apart from first-time registration.
         env.storage()
             .persistent()
             .set(&DataKey::TrustedIssuer(issuer.clone()), &false);
 
-        // Read the append-only index and construct a compacted vector of
-        // currently-trusted issuers. Do all work in-memory and perform a
-        // single `set` at the end so partial progress is never persisted.
-        let ever_registered: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::IssuersIndex)
-            .unwrap_or(Vec::new(&env));
-
-        let mut compacted = Vec::new(&env);
-        for addr in ever_registered.iter() {
-            let is_trusted: bool = env
+        // Remove the issuer's indexed entry, shifting later entries down.
+        // If the call fails partway (e.g. out of gas) the whole transaction
+        // aborts, so the tombstone and index never diverge.
+        let count = issuer_index_count(&env).unwrap_or(0);
+        let mut position: Option<u32> = None;
+        for i in 0..count {
+            let entry: Address = env
                 .storage()
                 .persistent()
-                .get(&DataKey::TrustedIssuer(addr.clone()))
-                .unwrap_or(false);
-            if is_trusted {
-                compacted.push_back(addr);
+                .get(&DataKey::IssuerIndex(i))
+                .expect("issuer index entry missing");
+            if entry == issuer {
+                position = Some(i);
+                break;
             }
         }
-
-        // Write the compacted index once. If this call fails (e.g. out of
-        // gas), the entire transaction will abort and the previous
-        // `TrustedIssuer` tombstone write will be rolled back too.
-        env.storage()
-            .persistent()
-            .set(&DataKey::IssuersIndex, &compacted);
+        if let Some(position) = position {
+            for i in position..count - 1 {
+                let next: Address = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::IssuerIndex(i + 1))
+                    .expect("issuer index entry missing");
+                let key = DataKey::IssuerIndex(i);
+                env.storage().persistent().set(&key, &next);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::IssuerIndex(count - 1));
+            env.storage()
+                .persistent()
+                .set(&DataKey::IssuerCount, &(count - 1));
+        }
         env.storage().persistent().extend_ttl(
-            &DataKey::IssuersIndex,
+            &DataKey::IssuerCount,
             PERS_TTL_THRESHOLD,
             PERS_TTL_EXTEND,
         );
 
         env.events().publish((symbol_short!("IssDeReg"),), issuer);
+        Ok(())
+    }
+
+    /// Authorize a delegate to anchor and revoke credentials for an issuer.
+    ///
+    /// Only the issuer can grant this permission. The delegate must sign each
+    /// credential operation themselves; issuer attribution remains unchanged.
+    pub fn add_issuer_delegate(
+        env: Env,
+        issuer: Address,
+        delegate: Address,
+    ) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
+        issuer.require_auth();
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone()))
+            .unwrap_or(false)
+        {
+            return Err(IdentityOracleError::IssuerNotRegistered);
+        }
+        if issuer == delegate {
+            return Err(IdentityOracleError::InvalidIssuerDelegate);
+        }
+
+        let key = DataKey::IssuerDelegate(issuer.clone(), delegate.clone());
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&key)
+            .unwrap_or(false)
+        {
+            return Err(IdentityOracleError::IssuerDelegateAlreadyExists);
+        }
+
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        env.events()
+            .publish((symbol_short!("IssDelAdd"),), (issuer, delegate));
+        Ok(())
+    }
+
+    /// Remove an issuer delegate's permission to manage credentials.
+    ///
+    /// Only the original issuer can remove its delegates. Removal takes
+    /// effect immediately for subsequent operations.
+    pub fn remove_issuer_delegate(
+        env: Env,
+        issuer: Address,
+        delegate: Address,
+    ) -> Result<(), IdentityOracleError> {
+        ensure_not_paused(&env)?;
+        issuer.require_auth();
+
+        let key = DataKey::IssuerDelegate(issuer.clone(), delegate.clone());
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&key)
+            .unwrap_or(false)
+        {
+            return Err(IdentityOracleError::IssuerDelegateNotFound);
+        }
+
+        env.storage().persistent().set(&key, &false);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        env.events()
+            .publish((symbol_short!("IssDelRem"),), (issuer, delegate));
         Ok(())
     }
 
@@ -741,6 +1119,7 @@ impl IdentityOracle {
             return Err(IdentityOracleError::InvalidCID);
         }
 
+        let is_new = !Self::has_anchored_did(env.clone(), subject.clone());
         env.storage()
             .persistent()
             .set(&DataKey::DIDDocument(subject.clone()), &did_doc_cid);
@@ -750,7 +1129,9 @@ impl IdentityOracle {
             PERS_TTL_EXTEND,
         );
         record_last_state_change(&env, &subject);
-        increment_dids_anchored(&env);
+        if is_new {
+            increment_dids_anchored(&env);
+        }
         env.events()
             .publish((symbol_short!("DIDAnch"),), (subject, did_doc_cid));
         Ok(())
@@ -818,6 +1199,7 @@ impl IdentityOracle {
     }
 
     /// Anchor a verifiable credential (VC) for a subject issued by a trusted issuer.
+    /// A VC hash may only be anchored once per subject, even after revocation.
     pub fn anchor_vc(
         env: Env,
         issuer: Address,
@@ -836,77 +1218,57 @@ impl IdentityOracle {
         vc_hash: BytesN<32>,
         credential_type: Symbol,
     ) -> Result<(), IdentityOracleError> {
-        ensure_not_paused(&env)?;
-        issuer.require_auth();
-        let is_trusted: bool = env
-            .storage()
-            .persistent()
-            .get(&DataKey::TrustedIssuer(issuer.clone()))
-            .unwrap_or(false);
-        if !is_trusted {
-            return Err(IdentityOracleError::IssuerNotRegistered);
-        }
+        anchor_vc_core(
+            &env,
+            issuer.clone(),
+            issuer,
+            subject,
+            vc_hash,
+            credential_type,
+        )
+    }
 
-        let key = DataKey::VCAnchors(subject.clone());
-        let mut anchors: Vec<IdentityVCRecord> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(Vec::new(&env));
+    /// Anchor a VC using an issuer-authorized delegate's signature.
+    ///
+    /// The original issuer remains recorded as the VC issuer.
+    pub fn anchor_vc_as_delegate(
+        env: Env,
+        issuer: Address,
+        delegate: Address,
+        subject: Address,
+        vc_hash: BytesN<32>,
+    ) -> Result<(), IdentityOracleError> {
+        anchor_vc_core(
+            &env,
+            issuer,
+            delegate,
+            subject,
+            vc_hash,
+            generic_credential_type(&env),
+        )
+    }
 
-        // Dedup: same (issuer, vc_hash) pair is a no-op
-        for i in 0..anchors.len() {
-            let record = anchors.get(i).unwrap();
-            if record.vc_hash == vc_hash && record.issuer == issuer {
-                return Ok(());
-            }
-        }
+    /// Anchor a typed VC using an issuer-authorized delegate's signature.
+    pub fn anchor_vc_typed_as_delegate(
+        env: Env,
+        issuer: Address,
+        delegate: Address,
+        subject: Address,
+        vc_hash: BytesN<32>,
+        credential_type: Symbol,
+    ) -> Result<(), IdentityOracleError> {
+        anchor_vc_core(&env, issuer, delegate, subject, vc_hash, credential_type)
+    }
 
-        // Enforce active VC cap: revoked VCs do not count toward the limit.
-        let active_count: u32 = anchors
-            .iter()
-            .filter(|r| !r.revoked && !is_record_revoked(&env, r))
-            .count() as u32;
-        if active_count >= MAX_VCS_PER_SUBJECT {
-            return Err(IdentityOracleError::VCLimitReached);
-        }
-
-        let record = IdentityVCRecord {
-            vc_hash: vc_hash.clone(),
-            issuer: issuer.clone(),
-            anchored_at: env.ledger().timestamp(),
-            revoked: false,
-        };
-        let is_active = !is_record_revoked(&env, &record);
-
-        store_credential_type(&env, &subject, &vc_hash, credential_type);
-
-        anchors.push_back(record);
-        env.storage().persistent().set(&key, &anchors);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
-        record_last_state_change(&env, &subject);
-
-        if let Some(mut active_count) = load_active_vc_count(&env, &subject) {
-            if is_active {
-                active_count = active_count
-                    .checked_add(1)
-                    .expect("active VC count overflow");
-            }
-            let active_key = DataKey::ActiveVCCount(subject.clone());
-            env.storage().persistent().set(&active_key, &active_count);
-            env.storage()
-                .persistent()
-                .extend_ttl(&active_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
-        } else {
-            seed_active_vc_count(&env, &subject);
-        }
-
-        increment_vcs_anchored(&env);
-        env.events()
-            .publish((symbol_short!("VCAnch"),), (issuer, subject, vc_hash));
-        Ok(())
+    /// Mark a previously anchored VC as revoked by its issuer-authorized delegate.
+    pub fn mark_vc_revoked_as_delegate(
+        env: Env,
+        issuer: Address,
+        delegate: Address,
+        subject: Address,
+        vc_hash: BytesN<32>,
+    ) -> Result<(), IdentityOracleError> {
+        mark_vc_revoked_core(&env, issuer, delegate, subject, vc_hash)
     }
 
     /// Mark a previously anchored VC as revoked by its issuer.
@@ -916,58 +1278,7 @@ impl IdentityOracle {
         subject: Address,
         vc_hash: BytesN<32>,
     ) -> Result<(), IdentityOracleError> {
-        ensure_not_paused(&env)?;
-        issuer.require_auth();
-        let key = DataKey::VCAnchors(subject.clone());
-        let anchors: Vec<IdentityVCRecord> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(Vec::new(&env));
-
-        let mut found = false;
-        let mut transitioned_to_revoked = false;
-        let mut updated = Vec::new(&env);
-        for mut record in anchors.iter() {
-            if record.vc_hash == vc_hash && record.issuer == issuer {
-                if !record.revoked {
-                    transitioned_to_revoked = true;
-                }
-                record.revoked = true;
-                found = true;
-            }
-            updated.push_back(record);
-        }
-
-        if !found {
-            return Err(IdentityOracleError::VCNotFound);
-        }
-
-        env.storage().persistent().set(&key, &updated);
-        if transitioned_to_revoked {
-            record_last_state_change(&env, &subject);
-            increment_vcs_revoked(&env, 1);
-            if let Some(mut active_count) = load_active_vc_count(&env, &subject) {
-                active_count = active_count
-                    .checked_sub(1)
-                    .expect("active VC count underflow");
-                let active_key = DataKey::ActiveVCCount(subject.clone());
-                env.storage().persistent().set(&active_key, &active_count);
-                env.storage().persistent().extend_ttl(
-                    &active_key,
-                    PERS_TTL_THRESHOLD,
-                    PERS_TTL_EXTEND,
-                );
-            } else {
-                seed_active_vc_count(&env, &subject);
-            }
-        } else if load_active_vc_count(&env, &subject).is_none() {
-            seed_active_vc_count(&env, &subject);
-        }
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
-        Ok(())
+        mark_vc_revoked_core(&env, issuer.clone(), issuer, subject, vc_hash)
     }
 
     /// Check if a subject has at least one non-revoked verifiable credential anchored.
@@ -1047,6 +1358,9 @@ impl IdentityOracle {
     ///
     /// Auth: The `subject` must provide a valid signature.
     pub fn reactivate_identity(env: Env, subject: Address) {
+        if let Err(error) = ensure_not_paused(&env) {
+            soroban_sdk::panic_with_error!(&env, error);
+        }
         subject.require_auth();
 
         env.storage()
@@ -1165,6 +1479,44 @@ impl IdentityOracle {
         get_stored_credential_type(&env, &subject, &vc_hash)
     }
 
+    /// Returns `true` if `subject` has at least one active (non-revoked)
+    /// credential whose type label equals `cred_type`.
+    ///
+    /// A credential counts as revoked if it was marked via `mark_vc_revoked`
+    /// or the linked revocation registry reports its hash as revoked (same rule
+    /// as `is_verified` / `get_vc_details`). Like `is_verified`, this returns
+    /// `false` for a subject that has deactivated their identity. Credentials
+    /// anchored with `anchor_vc` (no type) carry the default `generic` label.
+    ///
+    /// Read-only: avoids fetching and filtering every credential off-chain.
+    pub fn has_credential_type(env: Env, subject: Address, cred_type: Symbol) -> bool {
+        if env
+            .storage()
+            .persistent()
+            .get(&DataKey::Deactivated(subject.clone()))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+
+        let anchors: Vec<IdentityVCRecord> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VCAnchors(subject.clone()))
+            .unwrap_or(Vec::new(&env));
+
+        for record in anchors.iter() {
+            // Check the (cheap) type label first so the cross-contract
+            // revocation lookup only runs for credentials that could match.
+            if get_stored_credential_type(&env, &subject, &record.vc_hash) == cred_type
+                && !is_record_revoked(&env, &record)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Set an issuer's trust multiplier in basis points (100 = 1Ã—, 200 = 2Ã—).
     ///
     /// Auth: admin only â€” verified via `require_admin`.
@@ -1185,9 +1537,11 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        let tier_key = DataKey::IssuerTier(issuer.clone());
+        env.storage().persistent().set(&tier_key, &weight_bps);
         env.storage()
             .persistent()
-            .set(&DataKey::IssuerTier(issuer.clone()), &weight_bps);
+            .extend_ttl(&tier_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
         env.events()
             .publish((symbol_short!("IssTier"),), (issuer, weight_bps));
         Ok(())
@@ -1222,6 +1576,9 @@ impl IdentityOracle {
     /// that has not been revoked, and `false` when no matching active record
     /// exists. This function is read-only and does not require authentication.
     pub fn verify_vc(env: Env, subject: Address, vc_hash: BytesN<32>) -> bool {
+        if Self::is_deactivated(env.clone(), subject.clone()) {
+            return false;
+        }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
             .storage()
@@ -1247,8 +1604,17 @@ impl IdentityOracle {
     /// Returns a vector of booleans of equal length to `vc_hashes`, where each
     /// element is `true` if the corresponding VC is anchored and active (not revoked),
     /// and `false` otherwise (unanchored or revoked). An empty input vector returns
-    /// an empty vector. This function is read-only and does not require authentication.
-    pub fn batch_verify_vc(env: Env, subject: Address, vc_hashes: Vec<BytesN<32>>) -> Vec<bool> {
+    /// an empty vector. Batches larger than `MAX_VERIFY_BATCH_SIZE` are
+    /// rejected with `BatchTooLarge`. This function is read-only and does not
+    /// require authentication.
+    pub fn batch_verify_vc(
+        env: Env,
+        subject: Address,
+        vc_hashes: Vec<BytesN<32>>,
+    ) -> Result<Vec<bool>, IdentityOracleError> {
+        if vc_hashes.len() > MAX_VERIFY_BATCH_SIZE {
+            return Err(IdentityOracleError::BatchTooLarge);
+        }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
             .storage()
@@ -1267,7 +1633,7 @@ impl IdentityOracle {
             }
             results.push_back(is_valid);
         }
-        results
+        Ok(results)
     }
 
     /// Propose a new contract admin (step 1 of two-step admin transfer).
@@ -1278,13 +1644,15 @@ impl IdentityOracle {
     /// Auth: current admin only â€” verified via `require_admin`.
     pub fn propose_new_admin(env: Env, new_admin: Address) -> Result<(), IdentityOracleError> {
         ensure_not_paused(&env)?;
-        require_admin(&env);
+        let admin = require_admin(&env);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
+        env.events()
+            .publish((symbol_short!("AdProp"),), (admin, new_admin));
         Ok(())
     }
 
@@ -1310,8 +1678,15 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        let previous: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events()
+            .publish((symbol_short!("AdAccept"),), (previous, new_admin));
         Ok(())
     }
 
@@ -1324,7 +1699,10 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
         Ok(())
     }
 
@@ -1362,8 +1740,15 @@ impl IdentityOracle {
     }
 
     /// Returns the total count of currently registered (active) trusted issuers.
+    ///
+    /// O(1) once migrated: the indexed entries hold exactly the trusted set,
+    /// so this is a single `IssuerCount` read. Pre-v3 deployments that have
+    /// not migrated yet fall back to counting the legacy index.
     pub fn get_issuer_count(env: Env) -> u32 {
-        get_active_issuers(&env).len()
+        match issuer_index_count(&env) {
+            Some(count) => count,
+            None => get_active_issuers(&env).len(),
+        }
     }
 
     /// Returns a paginated sub-slice of currently registered (active) trusted issuers.
@@ -1371,18 +1756,46 @@ impl IdentityOracle {
     /// `start_index` is the zero-based offset into the active issuer list.
     /// `limit` is bounded to at most `MAX_ISSUER_PAGE_LIMIT` (50).
     /// If `start_index` is at or beyond the total number of issuers, an empty vector is returned.
+    ///
+    /// O(limit) once migrated: only the requested `IssuerIndex` entries are
+    /// read, never the full issuer set.
     pub fn get_issuers_paginated(env: Env, start_index: u32, limit: u32) -> Vec<Address> {
-        let active = get_active_issuers(&env);
-        let total = active.len();
         let bounded_limit = limit.min(MAX_ISSUER_PAGE_LIMIT);
         let mut result = Vec::new(&env);
-        if start_index < total {
-            let end_index = start_index.saturating_add(bounded_limit).min(total);
-            for i in start_index..end_index {
-                result.push_back(active.get(i).unwrap());
+        match issuer_index_count(&env) {
+            Some(total) => {
+                if start_index < total {
+                    let end_index = start_index.saturating_add(bounded_limit).min(total);
+                    for i in start_index..end_index {
+                        let issuer: Address = env
+                            .storage()
+                            .persistent()
+                            .get(&DataKey::IssuerIndex(i))
+                            .expect("issuer index entry missing");
+                        result.push_back(issuer);
+                    }
+                }
+            }
+            None => {
+                let active = get_active_issuers(&env);
+                let total = active.len();
+                if start_index < total {
+                    let end_index = start_index.saturating_add(bounded_limit).min(total);
+                    for i in start_index..end_index {
+                        result.push_back(active.get(i).unwrap());
+                    }
+                }
             }
         }
         result
+    }
+
+    /// Return whether an issuer is currently trusted to issue credentials.
+    pub fn is_trusted_issuer(env: Env, issuer: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TrustedIssuer(issuer))
+            .unwrap_or(false)
     }
 
     /// Returns the currently registered (non-deregistered) trusted issuers, bounded to the first page.
@@ -1662,24 +2075,27 @@ mod tests {
 
         client.deregister_issuer(&issuer);
 
-        let (is_trusted, index_ttl, index): (bool, u32, Vec<Address>) =
+        let (is_trusted, count_ttl, count, entry_present): (bool, u32, u32, bool) =
             env.as_contract(&contract_id, || {
-                let index_key = DataKey::IssuersIndex;
                 (
                     env.storage()
                         .persistent()
                         .get(&DataKey::TrustedIssuer(issuer.clone()))
                         .unwrap_or(true),
-                    env.storage().persistent().get_ttl(&index_key),
+                    env.storage().persistent().get_ttl(&DataKey::IssuerCount),
                     env.storage()
                         .persistent()
-                        .get(&index_key)
-                        .unwrap_or(Vec::new(&env)),
+                        .get(&DataKey::IssuerCount)
+                        .unwrap_or(u32::MAX),
+                    env.storage()
+                        .persistent()
+                        .has(&DataKey::IssuerIndex(0)),
                 )
             });
         assert!(!is_trusted);
-        assert!(index.is_empty());
-        assert!(index_ttl > PERS_TTL_THRESHOLD);
+        assert_eq!(count, 0);
+        assert!(!entry_present);
+        assert!(count_ttl > PERS_TTL_THRESHOLD);
     }
 
     #[test]
@@ -2137,7 +2553,7 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_vc_hash_same_issuer_is_noop() {
+    fn test_duplicate_vc_hash_same_issuer_returns_error() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(IdentityOracle, ());
@@ -2155,12 +2571,59 @@ mod tests {
         // First anchor should succeed
         assert!(client.try_anchor_vc(&issuer, &subject, &vc_hash).is_ok());
 
-        // Second anchor with same issuer + same hash should be a no-op (not error)
-        assert!(client.try_anchor_vc(&issuer, &subject, &vc_hash).is_ok());
+        // A repeat is explicitly rejected, with the original record unchanged.
+        assert_eq!(
+            client.try_anchor_vc(&issuer, &subject, &vc_hash),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
 
         // Count should be 1, not 2
         assert_eq!(client.get_total_vc_count(&subject), 1);
         assert_eq!(client.get_active_vc_count(&subject), 1);
+    }
+
+    #[test]
+    fn test_cross_issuer_duplicate_cannot_overwrite_credential_type() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer_a = Address::generate(&env);
+        let issuer_b = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let other_subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[42; 32]);
+        let kyc = Symbol::new(&env, "kyc");
+        let income = Symbol::new(&env, "income");
+        client.initialize(&admin);
+        client.register_issuer(&issuer_a);
+        client.register_issuer(&issuer_b);
+
+        client.anchor_vc_typed(&issuer_a, &subject, &hash, &kyc);
+        assert_eq!(
+            client.try_anchor_vc_typed(&issuer_b, &subject, &hash, &income),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
+        assert_eq!(client.get_vc_credential_type(&subject, &hash), kyc);
+        assert!(client.has_credential_type(&subject, &kyc));
+        assert!(!client.has_credential_type(&subject, &income));
+        assert_eq!(client.get_total_vc_count(&subject), 1);
+        assert_eq!(client.get_active_vc_count(&subject), 1);
+
+        // A revoked record retains the reservation, preventing historical
+        // type metadata from being reassigned by a different issuer.
+        client.mark_vc_revoked(&issuer_a, &subject, &hash);
+        assert_eq!(
+            client.try_anchor_vc_typed(&issuer_b, &subject, &hash, &income),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
+        assert_eq!(client.get_vc_credential_type(&subject, &hash), kyc);
+        assert_eq!(client.get_total_vc_count(&subject), 1);
+
+        // Uniqueness is scoped to a subject, not the entire contract.
+        client.anchor_vc_typed(&issuer_b, &other_subject, &hash, &income);
+        assert_eq!(client.get_vc_credential_type(&other_subject, &hash), income);
     }
 
     #[test]
@@ -2417,6 +2880,24 @@ mod tests {
     }
 
     #[test]
+    fn test_upgrade_emits_wasm_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+        // Soroban SDK 22.0.11 doctest contract, used as a valid upgrade target.
+        let wasm = include_bytes!("../test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+        client.upgrade(&hash);
+        let (id, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(id, contract_id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(emitted, hash);
+    }
+
+    #[test]
     fn test_upgrade_rejects_without_admin_auth() {
         let env = Env::default();
         env.mock_all_auths();
@@ -2485,6 +2966,96 @@ mod tests {
 
         client.unpause();
         assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_paused_issuer_management_migration_and_reactivation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let new_issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.deactivate_identity(&subject);
+        client.pause();
+
+        assert_eq!(
+            client.try_register_issuer(&new_issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_deregister_issuer(&issuer),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_migrate(),
+            Err(Ok(IdentityOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_reactivate_identity(&subject),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                IdentityOracleError::ContractPaused as u32,
+            )))
+        );
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(issuer.clone())),
+                Some(true)
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::TrustedIssuer(new_issuer.clone())),
+                None
+            );
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, bool>(&DataKey::Deactivated(subject.clone())),
+                Some(true)
+            );
+        });
+        client.unpause();
+        client.register_issuer(&new_issuer);
+        client.deregister_issuer(&issuer);
+        client.migrate();
+        client.reactivate_identity(&subject);
+    }
+
+    #[test]
+    fn test_delegation_requires_registered_issuer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
+        env.as_contract(&contract_id, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::IssuerDelegate(issuer.clone(), delegate.clone())));
+        });
+        client.register_issuer(&issuer);
+        client.add_issuer_delegate(&issuer, &delegate);
+        client.remove_issuer_delegate(&issuer, &delegate);
+        client.deregister_issuer(&issuer);
+        assert_eq!(
+            client.try_add_issuer_delegate(&issuer, &delegate),
+            Err(Ok(IdentityOracleError::IssuerNotRegistered))
+        );
     }
 
     #[test]
@@ -2629,6 +3200,11 @@ mod tests {
 
         let stats = client.get_protocol_stats();
         assert_eq!(stats.total_dids_anchored, 1);
+
+        let updated_cid = String::from_str(&env, "ipfs://QmUpdatedDIDStats");
+        client.anchor_did(&subject, &updated_cid);
+        assert_eq!(client.get_protocol_stats().total_dids_anchored, 1);
+        assert_eq!(client.get_did_document(&subject), Some(updated_cid));
 
         let subject2 = Address::generate(&env);
         let cid2 = String::from_str(&env, "ipfs://QmTestDIDStats2");
@@ -3002,8 +3578,11 @@ mod tests {
         let stats_after_first = client.get_protocol_stats();
         assert_eq!(stats_after_first.total_vcs_anchored, 1);
 
-        // Duplicate (issuer, hash) pair should be a no-op
-        client.anchor_vc(&issuer, &subject, &vc_hash);
+        // A rejected duplicate must not change protocol counters.
+        assert_eq!(
+            client.try_anchor_vc(&issuer, &subject, &vc_hash),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
         let stats_after_dedup = client.get_protocol_stats();
         assert_eq!(stats_after_dedup.total_vcs_anchored, 1);
     }
@@ -3078,6 +3657,63 @@ mod tests {
         }
 
         assert_eq!(client.get_active_vc_count(&subject), 100);
+    }
+
+    #[test]
+    fn test_total_vc_anchor_cap_bounds_revoked_growth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+
+        let subject = Address::generate(&env);
+
+        let hash = |batch: u8, i: u8| {
+            let mut hash_arr = [0u8; 32];
+            hash_arr[0] = i;
+            hash_arr[1] = batch;
+            BytesN::from_array(&env, &hash_arr)
+        };
+
+        // Fill the active cap, revoke everything, refill: 200 total entries,
+        // 100 of them revoked. The active cap alone would allow this cycle
+        // to repeat forever.
+        for i in 0..100u8 {
+            client.anchor_vc(&issuer, &subject, &hash(4, i));
+        }
+        for i in 0..100u8 {
+            client.mark_vc_revoked(&issuer, &subject, &hash(4, i));
+        }
+        for i in 0..100u8 {
+            client.anchor_vc(&issuer, &subject, &hash(5, i));
+        }
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+        assert_eq!(client.get_active_vc_count(&subject), 100);
+
+        // Freeing an active slot does not free a total slot: the next new
+        // credential is rejected by the total cap, not the active cap.
+        client.mark_vc_revoked(&issuer, &subject, &hash(5, 0));
+        assert_eq!(client.get_active_vc_count(&subject), 99);
+        let result = client.try_anchor_vc(&issuer, &subject, &hash(6, 0));
+        assert_eq!(
+            result,
+            Err(Ok(IdentityOracleError::TotalVCLimitReached))
+        );
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+
+        // Re-anchoring an existing (hash, issuer) pair stays an idempotent
+        // no-op at the cap, and existing queries keep working.
+        client.anchor_vc(&issuer, &subject, &hash(5, 1));
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+        assert!(client.verify_vc(&subject, &hash(5, 1)));
+        assert!(!client.verify_vc(&subject, &hash(4, 0)));
+        assert_eq!(client.list_revoked_for_subject(&subject).len(), 101);
     }
 
     #[test]
@@ -3244,6 +3880,232 @@ mod tests {
     }
 
     #[test]
+    fn test_has_credential_type_true_for_active_matching_credential() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let kyc = Symbol::new(&env, "kyc");
+        client.anchor_vc_typed(
+            &issuer,
+            &subject,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &kyc,
+        );
+        assert!(client.has_credential_type(&subject, &kyc));
+    }
+
+    #[test]
+    fn test_has_credential_type_false_when_none_anchored_or_type_absent() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        let kyc = Symbol::new(&env, "kyc");
+        // Nothing anchored at all.
+        assert!(!client.has_credential_type(&subject, &kyc));
+
+        // Anchored credential of a different type does not match.
+        client.anchor_vc_typed(
+            &issuer,
+            &subject,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Symbol::new(&env, "income"),
+        );
+        assert!(!client.has_credential_type(&subject, &kyc));
+        // Another subject's credentials never leak across subjects.
+        assert!(!client.has_credential_type(&stranger, &Symbol::new(&env, "income")));
+    }
+
+    #[test]
+    fn test_has_credential_type_false_once_all_of_that_type_are_revoked() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let kyc = Symbol::new(&env, "kyc");
+        let kyc_a = BytesN::from_array(&env, &[1u8; 32]);
+        let kyc_b = BytesN::from_array(&env, &[2u8; 32]);
+        client.anchor_vc_typed(&issuer, &subject, &kyc_a, &kyc);
+        client.anchor_vc_typed(&issuer, &subject, &kyc_b, &kyc);
+        assert!(client.has_credential_type(&subject, &kyc));
+
+        // One of two revoked: still true.
+        client.mark_vc_revoked(&issuer, &subject, &kyc_a);
+        assert!(client.has_credential_type(&subject, &kyc));
+
+        // All revoked: false.
+        client.mark_vc_revoked(&issuer, &subject, &kyc_b);
+        assert!(!client.has_credential_type(&subject, &kyc));
+    }
+
+    #[test]
+    fn test_has_credential_type_with_multiple_credential_types() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let kyc = Symbol::new(&env, "kyc");
+        let income = Symbol::new(&env, "income");
+        let employment = Symbol::new(&env, "employment");
+        let kyc_hash = BytesN::from_array(&env, &[1u8; 32]);
+        let income_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let employment_hash = BytesN::from_array(&env, &[3u8; 32]);
+        client.anchor_vc_typed(&issuer, &subject, &kyc_hash, &kyc);
+        client.anchor_vc_typed(&issuer, &subject, &income_hash, &income);
+        client.anchor_vc_typed(&issuer, &subject, &employment_hash, &employment);
+
+        assert!(client.has_credential_type(&subject, &kyc));
+        assert!(client.has_credential_type(&subject, &income));
+        assert!(client.has_credential_type(&subject, &employment));
+        assert!(!client.has_credential_type(&subject, &Symbol::new(&env, "education")));
+
+        // Revoking one type leaves the others untouched.
+        client.mark_vc_revoked(&issuer, &subject, &income_hash);
+        assert!(client.has_credential_type(&subject, &kyc));
+        assert!(!client.has_credential_type(&subject, &income));
+        assert!(client.has_credential_type(&subject, &employment));
+    }
+
+    #[test]
+    fn test_has_credential_type_untyped_credentials_are_generic() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        client.anchor_vc(&issuer, &subject, &BytesN::from_array(&env, &[9u8; 32]));
+        assert!(client.has_credential_type(&subject, &symbol_short!("generic")));
+        assert!(!client.has_credential_type(&subject, &Symbol::new(&env, "kyc")));
+    }
+
+    #[test]
+    fn test_has_credential_type_false_after_identity_deactivation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let kyc = Symbol::new(&env, "kyc");
+        client.anchor_vc_typed(
+            &issuer,
+            &subject,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &kyc,
+        );
+        assert!(client.has_credential_type(&subject, &kyc));
+        client.deactivate_identity(&subject);
+        assert!(!client.has_credential_type(&subject, &kyc));
+    }
+
+    #[test]
+    fn test_deactivated_subject_cannot_anchor_credentials() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[1; 32]);
+        let credential_type = Symbol::new(&env, "kyc");
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.add_issuer_delegate(&issuer, &delegate);
+        client.deactivate_identity(&subject);
+
+        let rejected = Err(Ok(IdentityOracleError::SubjectDeactivated));
+        assert_eq!(client.try_anchor_vc(&issuer, &subject, &hash), rejected);
+        assert_eq!(
+            client.try_anchor_vc_typed(&issuer, &subject, &hash, &credential_type),
+            rejected
+        );
+        assert_eq!(
+            client.try_anchor_vc_as_delegate(&issuer, &delegate, &subject, &hash),
+            rejected
+        );
+        assert_eq!(
+            client.try_anchor_vc_typed_as_delegate(
+                &issuer, &delegate, &subject, &hash, &credential_type
+            ),
+            rejected
+        );
+        assert_eq!(client.get_total_vc_count(&subject), 0);
+        client.reactivate_identity(&subject);
+        assert!(client.try_anchor_vc(&issuer, &subject, &hash).is_ok());
+        assert!(client.verify_vc(&subject, &hash));
+    }
+
+    #[test]
+    fn test_deactivated_subject_verification_rejects_active_legacy_records() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[2; 32]);
+        let missing = BytesN::from_array(&env, &[3; 32]);
+        client.initialize(&admin);
+        client.register_issuer(&issuer);
+        client.anchor_vc(&issuer, &subject, &hash);
+        assert!(client.verify_vc(&subject, &hash));
+
+        // Model a legacy state with a live record and a deactivated subject;
+        // the current deactivation method normally revokes existing records.
+        env.as_contract(&id, || {
+            env.storage().persistent().set(&DataKey::Deactivated(subject.clone()), &true);
+        });
+        assert!(!client.verify_vc(&subject, &hash));
+        let mut hashes = Vec::new(&env);
+        hashes.push_back(hash.clone());
+        hashes.push_back(missing);
+        hashes.push_back(hash);
+        let results = client.batch_verify_vc(&subject, &hashes);
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|value| !value));
+        let empty: Vec<BytesN<32>> = Vec::new(&env);
+        assert_eq!(client.batch_verify_vc(&subject, &empty).len(), 0);
+    }
+
+    #[test]
     fn test_batch_verify_vc_mixed_credentials() {
         let env = Env::default();
         env.mock_all_auths();
@@ -3314,5 +4176,124 @@ mod tests {
         let empty_hashes: Vec<BytesN<32>> = Vec::new(&env);
         let results = client.batch_verify_vc(&subject, &empty_hashes);
         assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn test_batch_verify_vc_rejects_oversized_batch() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let vc_hash = BytesN::from_array(&env, &[42u8; 32]);
+        client.anchor_vc(&issuer, &subject, &vc_hash);
+
+        // Exactly at the cap succeeds.
+        let mut at_cap = Vec::new(&env);
+        for _ in 0..MAX_VERIFY_BATCH_SIZE {
+            at_cap.push_back(vc_hash.clone());
+        }
+        let results = client.batch_verify_vc(&subject, &at_cap);
+        assert_eq!(results.len(), MAX_VERIFY_BATCH_SIZE);
+        assert!(results.iter().all(|valid| valid));
+
+        // One over the cap is rejected with the typed error, before any
+        // anchor scanning happens.
+        let mut over_cap = at_cap.clone();
+        over_cap.push_back(vc_hash.clone());
+        let result = client.try_batch_verify_vc(&subject, &over_cap);
+        assert_eq!(result, Err(Ok(IdentityOracleError::BatchTooLarge)));
+    }
+
+    #[test]
+    fn test_migrate_converts_legacy_issuers_index() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let issuer1 = Address::generate(&env);
+        let issuer2 = Address::generate(&env);
+        let issuer3 = Address::generate(&env);
+
+        // Seed pre-v3 state directly: legacy vector holding a tombstoned
+        // issuer between two trusted ones, no indexed entries, version 2.
+        env.as_contract(&contract_id, || {
+            let mut legacy = Vec::new(&env);
+            legacy.push_back(issuer1.clone());
+            legacy.push_back(issuer2.clone());
+            legacy.push_back(issuer3.clone());
+            env.storage()
+                .persistent()
+                .set(&DataKey::IssuersIndex, &legacy);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TrustedIssuer(issuer1.clone()), &true);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TrustedIssuer(issuer2.clone()), &false);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TrustedIssuer(issuer3.clone()), &true);
+            env.storage().persistent().remove(&DataKey::IssuerCount);
+            env.storage()
+                .instance()
+                .set(&DataKey::StorageVersion, &2u32);
+        });
+
+        // Read paths stay correct before migration via the legacy fallback.
+        assert_eq!(client.get_issuer_count(), 2);
+        let page = client.get_issuers_paginated(&0, &10);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get(0).unwrap(), issuer1);
+        assert_eq!(page.get(1).unwrap(), issuer3);
+
+        client.migrate();
+
+        // Tombstoned issuer dropped, order preserved, legacy entry removed.
+        assert_eq!(client.get_issuer_count(), 2);
+        let page = client.get_issuers_paginated(&0, &10);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get(0).unwrap(), issuer1);
+        assert_eq!(page.get(1).unwrap(), issuer3);
+        env.as_contract(&contract_id, || {
+            assert!(!env.storage().persistent().has(&DataKey::IssuersIndex));
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, u32>(&DataKey::IssuerCount),
+                Some(2)
+            );
+            assert_eq!(
+                env.storage()
+                    .instance()
+                    .get::<_, u32>(&DataKey::StorageVersion),
+                Some(3)
+            );
+        });
+
+        // Migration is idempotent, and indexed writes keep working after it:
+        // deregistering shifts later entries down, re-registering appends.
+        client.migrate();
+        client.deregister_issuer(&issuer1);
+        assert_eq!(client.get_issuer_count(), 1);
+        assert_eq!(
+            client.get_issuers_paginated(&0, &10).get(0).unwrap(),
+            issuer3
+        );
+        client.register_issuer(&issuer1);
+        assert_eq!(client.get_issuer_count(), 2);
+        let page = client.get_issuers_paginated(&0, &10);
+        assert_eq!(page.get(0).unwrap(), issuer3);
+        assert_eq!(page.get(1).unwrap(), issuer1);
     }
 }

@@ -1,13 +1,16 @@
 #[cfg(test)]
 mod tests {
     use credit_oracle::{
-        CreditOracle, CreditOracleClient, CreditOracleError, DataKey, DisputeStatus,
+        CreditOracle, CreditOracleClient, CreditOracleError, DataKey, DisputeStats, DisputeStatus,
         ProtocolMetrics, RepaymentEntry, RepaymentRecord, RepaymentRecordV1, ScoringWeights,
         SubjectTxStatsEntry, TxStats, MAX_BATCH_SIZE,
     };
     use governance::{Governance, GovernanceClient, GovernanceError};
     use identity_oracle::{IdentityOracle, IdentityOracleClient, IdentityOracleError};
-    use revocation_registry::{RevocationReason, RevocationRegistry, RevocationRegistryClient};
+    use revocation_registry::{
+        BatchRevocationEntry, RevocationReason, RevocationRegistry, RevocationRegistryClient,
+        RevocationRegistryError,
+    };
     use soroban_sdk::{
         contract, contractimpl, symbol_short,
         testutils::{Address as _, Events, Ledger as _},
@@ -517,6 +520,151 @@ mod tests {
     }
 
     #[test]
+    fn test_issuer_delegate_credential_management() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+
+        let issuer = Address::generate(&env);
+        identity.register_issuer(&issuer);
+
+        let subject = Address::generate(&env);
+        let primary_hash = BytesN::from_array(&env, &[1u8; 32]);
+        identity.anchor_vc(&issuer, &subject, &primary_hash);
+        assert!(identity.is_verified(&subject));
+        identity.mark_vc_revoked(&issuer, &subject, &primary_hash);
+        assert!(!identity.is_verified(&subject));
+
+        let delegate_one = Address::generate(&env);
+        let delegate_two = Address::generate(&env);
+        let unauthorized = Address::generate(&env);
+
+        assert_eq!(
+            identity.try_add_issuer_delegate(&issuer, &issuer),
+            Err(Ok(IdentityOracleError::InvalidIssuerDelegate))
+        );
+        identity.add_issuer_delegate(&issuer, &delegate_one);
+        identity.add_issuer_delegate(&issuer, &delegate_two);
+        assert_eq!(
+            identity.try_add_issuer_delegate(&issuer, &delegate_one),
+            Err(Ok(IdentityOracleError::IssuerDelegateAlreadyExists))
+        );
+        assert_eq!(
+            identity.try_remove_issuer_delegate(&issuer, &unauthorized),
+            Err(Ok(IdentityOracleError::IssuerDelegateNotFound))
+        );
+
+        let unauthorized_anchor_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let unauthorized_revoke_hash = BytesN::from_array(&env, &[3u8; 32]);
+        identity.anchor_vc(&issuer, &subject, &unauthorized_revoke_hash);
+        assert_eq!(
+            identity.try_anchor_vc_as_delegate(
+                &issuer,
+                &unauthorized,
+                &subject,
+                &unauthorized_anchor_hash
+            ),
+            Err(Ok(IdentityOracleError::NotAuthorized))
+        );
+        assert_eq!(
+            identity.try_mark_vc_revoked_as_delegate(
+                &issuer,
+                &unauthorized,
+                &subject,
+                &unauthorized_revoke_hash
+            ),
+            Err(Ok(IdentityOracleError::NotAuthorized))
+        );
+
+        let other_issuer = Address::generate(&env);
+        identity.register_issuer(&other_issuer);
+        let other_issuer_hash = BytesN::from_array(&env, &[8u8; 32]);
+        identity.anchor_vc(&other_issuer, &subject, &other_issuer_hash);
+        assert_eq!(
+            identity.try_mark_vc_revoked_as_delegate(
+                &other_issuer,
+                &delegate_one,
+                &subject,
+                &other_issuer_hash
+            ),
+            Err(Ok(IdentityOracleError::NotAuthorized))
+        );
+
+        let delegate_one_hash = BytesN::from_array(&env, &[4u8; 32]);
+        let delegate_two_hash = BytesN::from_array(&env, &[5u8; 32]);
+        identity.anchor_vc_as_delegate(
+            &issuer,
+            &delegate_one,
+            &subject,
+            &delegate_one_hash,
+        );
+        identity.anchor_vc_as_delegate(
+            &issuer,
+            &delegate_two,
+            &subject,
+            &delegate_two_hash,
+        );
+
+        let records = identity.get_vc_details(&subject);
+        assert!(records
+            .iter()
+            .any(|record| record.vc_hash == delegate_one_hash && record.issuer == issuer));
+        assert!(records
+            .iter()
+            .any(|record| record.vc_hash == delegate_two_hash && record.issuer == issuer));
+
+        identity.remove_issuer_delegate(&issuer, &delegate_one);
+        assert_eq!(
+            identity.try_anchor_vc_as_delegate(
+                &issuer,
+                &delegate_one,
+                &subject,
+                &BytesN::from_array(&env, &[6u8; 32])
+            ),
+            Err(Ok(IdentityOracleError::NotAuthorized))
+        );
+        assert_eq!(
+            identity.try_mark_vc_revoked_as_delegate(
+                &issuer,
+                &delegate_one,
+                &subject,
+                &delegate_one_hash
+            ),
+            Err(Ok(IdentityOracleError::NotAuthorized))
+        );
+
+        identity.mark_vc_revoked_as_delegate(
+            &issuer,
+            &delegate_two,
+            &subject,
+            &delegate_two_hash,
+        );
+        assert!(!identity.verify_vc(&subject, &delegate_two_hash));
+        assert!(identity.verify_vc(&subject, &delegate_one_hash));
+
+        // Even a configured delegate must provide its own Soroban auth.
+        env.mock_auths(&[]);
+        assert!(identity
+            .try_anchor_vc_as_delegate(
+                &issuer,
+                &delegate_two,
+                &subject,
+                &BytesN::from_array(&env, &[7u8; 32])
+            )
+            .is_err());
+        assert!(identity
+            .try_add_issuer_delegate(&issuer, &unauthorized)
+            .is_err());
+        assert!(identity
+            .try_remove_issuer_delegate(&issuer, &delegate_two)
+            .is_err());
+    }
+
+    #[test]
     fn test_set_identity_oracle_rejects_invalid_contract() {
         let env = Env::default();
         env.mock_all_auths();
@@ -559,6 +707,62 @@ mod tests {
             result,
             Err(Ok(IdentityOracleError::InvalidRevocationRegistry))
         );
+    }
+
+    #[test]
+    fn test_linked_registry_rejects_untrusted_hash_claims() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let identity_id = env.register(IdentityOracle, ());
+        let registry_id = env.register(RevocationRegistry, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let registry = RevocationRegistryClient::new(&env, &registry_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let single_hash = BytesN::from_array(&env, &[31; 32]);
+        let batch_hash = BytesN::from_array(&env, &[32; 32]);
+        let batch = soroban_sdk::vec![&env, batch_hash.clone()];
+        identity.initialize(&admin);
+        registry.initialize(&admin);
+        registry.set_identity_oracle(&identity_id);
+        identity.register_issuer(&issuer);
+        assert!(identity.is_trusted_issuer(&issuer));
+        assert!(!identity.is_trusted_issuer(&attacker));
+        identity.anchor_vc(&issuer, &subject, &single_hash);
+
+        assert_eq!(
+            registry.try_revoke_with_reason(&attacker, &subject, &single_hash, &1),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert_eq!(
+            registry.try_batch_revoke(&attacker, &batch),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert!(!registry.is_revoked(&single_hash));
+        assert!(!registry.is_revoked(&batch_hash));
+        assert_eq!(registry.get_revocation_record(&single_hash), None);
+        assert_eq!(registry.get_revocation_record(&batch_hash), None);
+        assert_eq!(registry.get_revocation_count(&attacker), 0);
+        registry.revoke_with_reason(&issuer, &subject, &single_hash, &1);
+        registry.batch_revoke(&issuer, &batch);
+        assert_eq!(
+            registry.get_revocation_record(&single_hash),
+            Some(issuer.clone())
+        );
+        assert_eq!(
+            registry.get_revocation_record(&batch_hash),
+            Some(issuer.clone())
+        );
+        identity.deregister_issuer(&issuer);
+        assert!(!identity.is_trusted_issuer(&issuer));
+        let another_hash = BytesN::from_array(&env, &[33; 32]);
+        assert_eq!(
+            registry.try_batch_revoke(&issuer, &soroban_sdk::vec![&env, another_hash.clone()]),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        assert!(!registry.is_revoked(&another_hash));
     }
 
     #[test]
@@ -3294,6 +3498,140 @@ mod tests {
         assert_eq!(credit.list_disputes(&subject).len(), 2);
     }
 
+    #[test]
+    fn test_dispute_stats_track_resolutions_expiration_and_failures() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let credit_id = env.register(CreditOracle, ());
+        let credit = CreditOracleClient::new(&env, &credit_id);
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        credit.initialize(&admin);
+
+        assert_eq!(credit.get_dispute_stats(), DisputeStats::default());
+
+        let tx_key = Symbol::new(&env, "tx_stats");
+        let repayment_key = Symbol::new(&env, "repayment");
+        let vc_key = Symbol::new(&env, "vc_count");
+        let bad_key = Symbol::new(&env, "bad_key");
+        let reason = String::from_str(&env, "test dispute");
+
+        assert_eq!(
+            credit.try_flag_score_input(&subject, &bad_key, &reason),
+            Err(Ok(CreditOracleError::InvalidInputKey))
+        );
+        assert_eq!(
+            credit.try_resolve_dispute(&subject, &tx_key, &true),
+            Err(Ok(CreditOracleError::DisputeNotFound))
+        );
+        assert_eq!(credit.get_dispute_stats(), DisputeStats::default());
+
+        credit.flag_score_input(&subject, &tx_key, &reason);
+        credit.flag_score_input(&subject, &repayment_key, &reason);
+        credit.flag_score_input(&subject, &vc_key, &reason);
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 3,
+                accepted: 0,
+                rejected: 0,
+            }
+        );
+
+        assert_eq!(
+            credit.try_flag_score_input(&subject, &tx_key, &reason),
+            Err(Ok(CreditOracleError::DisputeAlreadyPending))
+        );
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 3,
+                accepted: 0,
+                rejected: 0,
+            }
+        );
+
+        credit.resolve_dispute(&subject, &repayment_key, &false);
+        credit.resolve_dispute(&subject, &tx_key, &true);
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 1,
+                accepted: 1,
+                rejected: 1,
+            }
+        );
+
+        assert_eq!(
+            credit.try_resolve_dispute(&subject, &tx_key, &true),
+            Err(Ok(CreditOracleError::DisputeNotFound))
+        );
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 1,
+                accepted: 1,
+                rejected: 1,
+            }
+        );
+
+        // A newly filed dispute can expire without changing resolved totals.
+        credit.resolve_dispute(&subject, &vc_key, &true);
+        credit.flag_score_input(&subject, &vc_key, &reason);
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 1,
+                accepted: 2,
+                rejected: 1,
+            }
+        );
+
+        let expiry_ledger = env.ledger().sequence() + credit.get_dispute_timeout_ledgers();
+        env.ledger()
+            .set_sequence_number(expiry_ledger.saturating_sub(1));
+        assert_eq!(
+            credit.try_expire_dispute(&subject, &vc_key),
+            Err(Ok(CreditOracleError::DisputeNotExpired))
+        );
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 1,
+                accepted: 2,
+                rejected: 1,
+            }
+        );
+
+        env.ledger().set_sequence_number(expiry_ledger);
+        credit.expire_dispute(&subject, &vc_key);
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 0,
+                accepted: 2,
+                rejected: 1,
+            }
+        );
+        assert_eq!(
+            credit.get_dispute(&subject, &vc_key).unwrap().status,
+            DisputeStatus::Expired
+        );
+        assert_eq!(
+            credit.try_expire_dispute(&subject, &vc_key),
+            Err(Ok(CreditOracleError::DisputeNotFound))
+        );
+        assert_eq!(
+            credit.get_dispute_stats(),
+            DisputeStats {
+                pending: 0,
+                accepted: 2,
+                rejected: 1,
+            }
+        );
+    }
+
     /// Subjects cannot file a dispute for an unrecognised input key.
     #[test]
     fn test_dispute_invalid_input_key_rejected_integration() {
@@ -4004,5 +4342,312 @@ mod tests {
         let refiled = credit.get_dispute(&subject, &input_key).unwrap();
         assert_eq!(refiled.status, DisputeStatus::Pending);
         assert_eq!(refiled.created_at_ledger, env.ledger().sequence());
+    }
+
+    /// #1170: `has_credential_type` honours revocations made through the linked
+    /// revocation-registry (cross-contract), per credential type.
+    #[test]
+    fn test_has_credential_type_respects_registry_revocation_integration() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let revocation_id = env.register(RevocationRegistry, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let revocation = RevocationRegistryClient::new(&env, &revocation_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        revocation.initialize(&admin);
+        identity.set_revocation_registry(&revocation_id);
+        revocation.set_identity_oracle(&identity_id);
+
+        let issuer = Address::generate(&env);
+        identity.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let kyc = Symbol::new(&env, "kyc");
+        let income = Symbol::new(&env, "income");
+        let kyc_hash = BytesN::from_array(&env, &[1u8; 32]);
+        let income_hash = BytesN::from_array(&env, &[2u8; 32]);
+        identity.anchor_vc_typed(&issuer, &subject, &kyc_hash, &kyc);
+        identity.anchor_vc_typed(&issuer, &subject, &income_hash, &income);
+        assert!(identity.has_credential_type(&subject, &kyc));
+        assert!(identity.has_credential_type(&subject, &income));
+
+        // Revoke the income credential through the registry only.
+        revocation.revoke(&issuer, &subject, &income_hash);
+        assert!(!identity.has_credential_type(&subject, &income));
+        assert!(identity.has_credential_type(&subject, &kyc));
+
+        revocation.revoke(&issuer, &subject, &kyc_hash);
+        assert!(!identity.has_credential_type(&subject, &kyc));
+    }
+
+    /// #1172: pause blocks revocations (and therefore identity-oracle sees no
+    /// new revocation); `unpause(admin)` resumes them immediately.
+    #[test]
+    fn test_revocation_registry_pause_unpause_lifecycle_integration() {
+        use revocation_registry::RevocationRegistryError;
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let revocation_id = env.register(RevocationRegistry, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let revocation = RevocationRegistryClient::new(&env, &revocation_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        revocation.initialize(&admin);
+        identity.set_revocation_registry(&revocation_id);
+        revocation.set_identity_oracle(&identity_id);
+
+        let issuer = Address::generate(&env);
+        identity.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+        let vc_hash = BytesN::from_array(&env, &[5u8; 32]);
+        identity.anchor_vc_typed(&issuer, &subject, &vc_hash, &Symbol::new(&env, "kyc"));
+
+        revocation.pause();
+        assert_eq!(
+            revocation.try_revoke(&issuer, &subject, &vc_hash),
+            Err(Ok(RevocationRegistryError::ContractPaused))
+        );
+        assert!(
+            identity.is_verified(&subject),
+            "revocation must not apply while paused"
+        );
+
+        // Wrong address cannot unpause; the real admin can.
+        let intruder = Address::generate(&env);
+        assert_eq!(
+            revocation.try_unpause(&intruder),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+        revocation.unpause(&admin);
+        assert_eq!(
+            revocation.try_unpause(&admin),
+            Err(Ok(RevocationRegistryError::NotPaused))
+        );
+
+        revocation.revoke(&issuer, &subject, &vc_hash);
+        assert!(!identity.is_verified(&subject));
+    }
+
+    /// #1175: `is_score_expired` against a score computed with a linked
+    /// identity-oracle, as time passes.
+    #[test]
+    fn test_is_score_expired_with_linked_identity_oracle_integration() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let credit_id = env.register(CreditOracle, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        credit.initialize(&admin);
+        credit.set_identity_oracle(&admin, &identity_id);
+
+        let issuer = Address::generate(&env);
+        identity.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+        identity.anchor_vc(&issuer, &subject, &BytesN::from_array(&env, &[3u8; 32]));
+
+        // Unscored subject is expired.
+        let ninety_days: u64 = 90 * 86_400;
+        assert!(credit.is_score_expired(&subject, &ninety_days));
+
+        env.ledger().set_timestamp(2_000_000);
+        credit.compute_score(&subject);
+        assert!(!credit.is_score_expired(&subject, &ninety_days));
+
+        env.ledger().set_timestamp(2_000_000 + ninety_days);
+        assert!(
+            !credit.is_score_expired(&subject, &ninety_days),
+            "exactly at the limit is fresh"
+        );
+        env.ledger().set_timestamp(2_000_000 + ninety_days + 1);
+        assert!(credit.is_score_expired(&subject, &ninety_days));
+    }
+
+    #[test]
+    fn test_batch_revoke_with_subjects_syncs_identity_oracle_and_score_staleness() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let revocation_id = env.register(RevocationRegistry, ());
+        let credit_id = env.register(CreditOracle, ());
+
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let revocation = RevocationRegistryClient::new(&env, &revocation_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        revocation.initialize(&admin);
+        credit.initialize(&admin);
+
+        identity.set_revocation_registry(&revocation_id);
+        revocation.set_identity_oracle(&identity_id);
+        credit.set_identity_oracle(&admin, &identity_id);
+
+        let issuer = Address::generate(&env);
+        identity.register_issuer(&issuer);
+
+        let subject_a = Address::generate(&env);
+        let subject_b = Address::generate(&env);
+        identity.anchor_did(&subject_a, &test_cid(&env));
+        identity.anchor_did(&subject_b, &test_cid(&env));
+
+        let vc1 = BytesN::from_array(&env, &[61u8; 32]);
+        let vc2 = BytesN::from_array(&env, &[62u8; 32]);
+        let vc3 = BytesN::from_array(&env, &[63u8; 32]);
+        identity.anchor_vc(&issuer, &subject_a, &vc1);
+        identity.anchor_vc(&issuer, &subject_a, &vc2);
+        identity.anchor_vc(&issuer, &subject_b, &vc3);
+
+        assert_eq!(identity.get_active_vc_count(&subject_a), 2);
+        assert_eq!(identity.get_active_vc_count(&subject_b), 1);
+
+        let initial_ledger = 100u32;
+        env.ledger().set_sequence_number(initial_ledger);
+        credit.compute_score(&subject_a);
+        let score_before = credit.get_score(&subject_a).unwrap();
+        assert!(!score_before.stale);
+
+        let revoke_ledger = initial_ledger + 5;
+        env.ledger().set_sequence_number(revoke_ledger);
+
+        let entries = soroban_sdk::vec![
+            &env,
+            BatchRevocationEntry {
+                subject: subject_a.clone(),
+                vc_hash: vc1.clone(),
+                reason: RevocationReason::KeyCompromise as u32,
+            },
+            BatchRevocationEntry {
+                subject: subject_b.clone(),
+                vc_hash: vc3.clone(),
+                reason: RevocationReason::Superseded as u32,
+            },
+        ];
+        revocation.batch_revoke_with_subjects(&issuer, &entries);
+
+        assert!(revocation.is_revoked(&vc1));
+        assert!(!revocation.is_revoked(&vc2));
+        assert!(revocation.is_revoked(&vc3));
+        assert_eq!(
+            revocation.get_revocation_reason(&vc1),
+            Some(RevocationReason::KeyCompromise as u32)
+        );
+        assert_eq!(
+            revocation.get_revocation_reason(&vc3),
+            Some(RevocationReason::Superseded as u32)
+        );
+
+        assert!(!identity.verify_vc(&subject_a, &vc1));
+        assert!(identity.verify_vc(&subject_a, &vc2));
+        assert!(!identity.verify_vc(&subject_b, &vc3));
+
+        assert_eq!(identity.get_active_vc_count(&subject_a), 1);
+        assert_eq!(identity.get_active_vc_count(&subject_b), 0);
+        assert!(identity.is_verified(&subject_a));
+        assert!(!identity.is_verified(&subject_b));
+
+        assert_eq!(
+            identity.list_revoked_for_subject(&subject_a),
+            soroban_sdk::vec![&env, vc1]
+        );
+        assert_eq!(
+            identity.list_revoked_for_subject(&subject_b),
+            soroban_sdk::vec![&env, vc3]
+        );
+
+        assert_eq!(
+            identity.get_last_state_change_ledger(&subject_a),
+            Some(revoke_ledger)
+        );
+        assert_eq!(
+            identity.get_last_state_change_ledger(&subject_b),
+            Some(revoke_ledger)
+        );
+        assert_eq!(identity.get_protocol_stats().total_vcs_revoked, 2);
+
+        let score_after = credit.get_score(&subject_a).unwrap();
+        assert!(score_after.stale);
+    }
+
+    #[test]
+    fn test_batch_revoke_with_subjects_unknown_vc_rolls_back_and_rejects_untrusted() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let revocation_id = env.register(RevocationRegistry, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let revocation = RevocationRegistryClient::new(&env, &revocation_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        revocation.initialize(&admin);
+        identity.set_revocation_registry(&revocation_id);
+        revocation.set_identity_oracle(&identity_id);
+
+        let issuer = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let subject = Address::generate(&env);
+        identity.register_issuer(&issuer);
+
+        let anchored_vc = BytesN::from_array(&env, &[71u8; 32]);
+        let unknown_vc = BytesN::from_array(&env, &[72u8; 32]);
+        identity.anchor_vc(&issuer, &subject, &anchored_vc);
+
+        assert_eq!(
+            revocation.try_batch_revoke_with_subjects(
+                &attacker,
+                &soroban_sdk::vec![
+                    &env,
+                    BatchRevocationEntry {
+                        subject: subject.clone(),
+                        vc_hash: anchored_vc.clone(),
+                        reason: RevocationReason::AffiliationChanged as u32,
+                    }
+                ],
+            ),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+
+        let res = revocation.try_batch_revoke_with_subjects(
+            &issuer,
+            &soroban_sdk::vec![
+                &env,
+                BatchRevocationEntry {
+                    subject: subject.clone(),
+                    vc_hash: anchored_vc.clone(),
+                    reason: RevocationReason::KeyCompromise as u32,
+                },
+                BatchRevocationEntry {
+                    subject: subject.clone(),
+                    vc_hash: unknown_vc.clone(),
+                    reason: RevocationReason::Superseded as u32,
+                },
+            ],
+        );
+        assert!(
+            res.is_err(),
+            "batch containing unknown VC must fail when identity-oracle is linked"
+        );
+        assert!(!revocation.is_revoked(&anchored_vc));
+        assert!(!revocation.is_revoked(&unknown_vc));
+        assert_eq!(revocation.get_revocation_count(&issuer), 0);
+        assert!(identity.verify_vc(&subject, &anchored_vc));
+        assert_eq!(identity.get_active_vc_count(&subject), 1);
+        assert_eq!(identity.get_protocol_stats().total_vcs_revoked, 0);
     }
 }
