@@ -42,6 +42,7 @@
 //! | `credit-oracle` `Score` | yes | 518_400 |
 //! | `credit-oracle` `TxStats` | yes | 518_400 |
 //! | `credit-oracle` instance | yes (bumped in `initialize`) | 500_000 |
+//! | `revocation-registry` `RegisteredVCIssuer` | yes | 518_400 |
 //!
 //! Each entry is covered by a pair of tests: one proving the entry survives
 //! within its extended TTL, and one pinning that the host still archives it
@@ -66,6 +67,9 @@ mod tests {
     };
     use governance::{DataKey as GovernanceKey, Governance, GovernanceClient};
     use identity_oracle::{IdentityOracle, IdentityOracleClient};
+    use revocation_registry::{
+        RevocationKey, RevocationRegistry, RevocationRegistryClient, RevocationRegistryError,
+    };
     use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
     use soroban_sdk::testutils::{Address as _, Ledger as _};
     use soroban_sdk::{Address, BytesN, Env};
@@ -533,6 +537,109 @@ mod tests {
         advance(&env, 5_001);
 
         assert!(governance.get_proposal(&proposal_id).is_some());
+    }
+
+    // -----------------------------------------------------------------
+    // 6. Registered VC issuer (revocation-registry)
+    // -----------------------------------------------------------------
+
+    fn registry_with_revocation(
+        env: &Env,
+    ) -> (
+        Address,
+        RevocationRegistryClient<'_>,
+        Address,
+        Address,
+        BytesN<32>,
+    ) {
+        let id = env.register(RevocationRegistry, ());
+        let registry = RevocationRegistryClient::new(env, &id);
+
+        let admin = Address::generate(env);
+        let issuer = Address::generate(env);
+        let subject = Address::generate(env);
+        let vc_hash = BytesN::from_array(env, &[7u8; 32]);
+
+        registry.initialize(&admin);
+        // No identity oracle is linked, so the signing issuer claims the hash
+        // and `RegisteredVCIssuer` is written by this call.
+        registry.revoke_with_reason(&issuer, &subject, &vc_hash, &1);
+
+        (id, registry, issuer, subject, vc_hash)
+    }
+
+    /// `revoke_with_reason` extends `RegisteredVCIssuer` to PERS_TTL_EXTEND, so
+    /// issuer ownership of the hash is still enforced well past the
+    /// 4096-ledger default: a different issuer revoking the same hash is
+    /// rejected with `IssuerMismatch` instead of the call panicking on an
+    /// archived ownership entry (or, worse, claiming the hash).
+    #[test]
+    fn test_registered_vc_issuer_survives_within_extended_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (id, registry, _issuer, subject, vc_hash) = registry_with_revocation(&env);
+        env.as_contract(&id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&RevocationKey::RegisteredVCIssuer(vc_hash.clone())),
+                PERS_TTL_EXTEND,
+                "revoke_with_reason should extend the RegisteredVCIssuer TTL",
+            );
+        });
+
+        keep_instance_alive(&env, &id);
+        advance(&env, PERS_TTL_EXTEND - 1);
+
+        let other_issuer = Address::generate(&env);
+        assert_eq!(
+            registry.try_revoke_with_reason(&other_issuer, &subject, &vc_hash, &1),
+            Err(Ok(RevocationRegistryError::IssuerMismatch)),
+            "ownership must survive past the 4096-ledger default",
+        );
+    }
+
+    /// `batch_revoke` extends `RegisteredVCIssuer` the same way, so hashes
+    /// claimed through the batch path keep their ownership protection past
+    /// the 4096-ledger default too.
+    #[test]
+    fn test_registered_vc_issuer_batch_revoke_extends_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(RevocationRegistry, ());
+        let registry = RevocationRegistryClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let vc_hash = BytesN::from_array(&env, &[8u8; 32]);
+
+        registry.initialize(&admin);
+        let mut hashes = soroban_sdk::Vec::new(&env);
+        hashes.push_back(vc_hash.clone());
+        registry.batch_revoke(&issuer, &hashes);
+
+        env.as_contract(&id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&RevocationKey::RegisteredVCIssuer(vc_hash.clone())),
+                PERS_TTL_EXTEND,
+                "batch_revoke should extend the RegisteredVCIssuer TTL",
+            );
+        });
+
+        keep_instance_alive(&env, &id);
+        advance(&env, DEFAULT_PERSISTENT_TTL + 1);
+
+        let other_issuer = Address::generate(&env);
+        assert_eq!(
+            registry.try_revoke_with_reason(&other_issuer, &subject, &vc_hash, &1),
+            Err(Ok(RevocationRegistryError::IssuerMismatch)),
+            "batch-claimed ownership must survive past the 4096-ledger default",
+        );
     }
 
     /// Guards the assumption the whole module rests on: if a future SDK ever

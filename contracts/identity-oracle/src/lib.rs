@@ -122,13 +122,24 @@ pub enum IdentityOracleError {
     IssuerDelegateAlreadyExists = 14,
     /// The issuer delegate is not currently authorized.
     IssuerDelegateNotFound = 15,
-    /// The batch passed to `batch_verify_vc` exceeds `MAX_VERIFY_BATCH_SIZE`.
-    BatchTooLarge = 17,
+    /// The subject's anchor list has reached the maximum total number of
+    /// entries (active plus revoked) allowed.
+    TotalVCLimitReached = 16,
 }
 
 /// Maximum number of active (non-revoked) VCs a subject can have anchored.
 /// Prevents unbounded Vec growth and gas exhaustion on read paths.
 const MAX_VCS_PER_SUBJECT: u32 = 100;
+
+/// Maximum total number of VC anchor entries (active plus revoked) stored
+/// per subject. `MAX_VCS_PER_SUBJECT` alone does not bound the stored
+/// vector: repeatedly anchoring and revoking credentials keeps the active
+/// count under its cap while `VCAnchors(subject)` grows without limit, and
+/// every read path linearly scans that vector. This hard cap bounds the
+/// entry size; once reached, anchoring a new credential fails with
+/// `TotalVCLimitReached` even if some existing entries are revoked.
+/// Re-anchoring an already-anchored (hash, issuer) pair stays a no-op.
+const MAX_TOTAL_VC_ANCHORS: u32 = 200;
 
 /// Aggregate protocol-level counters stored in instance storage.
 ///
@@ -329,6 +340,10 @@ fn anchor_vc_core(
         if record.vc_hash == vc_hash && record.issuer == issuer {
             return Ok(());
         }
+    }
+
+    if anchors.len() >= MAX_TOTAL_VC_ANCHORS {
+        return Err(IdentityOracleError::TotalVCLimitReached);
     }
 
     let active_count: u32 = anchors
@@ -3578,6 +3593,63 @@ mod tests {
         }
 
         assert_eq!(client.get_active_vc_count(&subject), 100);
+    }
+
+    #[test]
+    fn test_total_vc_anchor_cap_bounds_revoked_growth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+
+        let subject = Address::generate(&env);
+
+        let hash = |batch: u8, i: u8| {
+            let mut hash_arr = [0u8; 32];
+            hash_arr[0] = i;
+            hash_arr[1] = batch;
+            BytesN::from_array(&env, &hash_arr)
+        };
+
+        // Fill the active cap, revoke everything, refill: 200 total entries,
+        // 100 of them revoked. The active cap alone would allow this cycle
+        // to repeat forever.
+        for i in 0..100u8 {
+            client.anchor_vc(&issuer, &subject, &hash(4, i));
+        }
+        for i in 0..100u8 {
+            client.mark_vc_revoked(&issuer, &subject, &hash(4, i));
+        }
+        for i in 0..100u8 {
+            client.anchor_vc(&issuer, &subject, &hash(5, i));
+        }
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+        assert_eq!(client.get_active_vc_count(&subject), 100);
+
+        // Freeing an active slot does not free a total slot: the next new
+        // credential is rejected by the total cap, not the active cap.
+        client.mark_vc_revoked(&issuer, &subject, &hash(5, 0));
+        assert_eq!(client.get_active_vc_count(&subject), 99);
+        let result = client.try_anchor_vc(&issuer, &subject, &hash(6, 0));
+        assert_eq!(
+            result,
+            Err(Ok(IdentityOracleError::TotalVCLimitReached))
+        );
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+
+        // Re-anchoring an existing (hash, issuer) pair stays an idempotent
+        // no-op at the cap, and existing queries keep working.
+        client.anchor_vc(&issuer, &subject, &hash(5, 1));
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+        assert!(client.verify_vc(&subject, &hash(5, 1)));
+        assert!(!client.verify_vc(&subject, &hash(4, 0)));
+        assert_eq!(client.list_revoked_for_subject(&subject).len(), 101);
     }
 
     #[test]
