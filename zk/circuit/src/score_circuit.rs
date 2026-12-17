@@ -75,6 +75,9 @@ pub struct ScoreWitness {
     pub repayment_rate_score: u32,
     pub repayment_volume_score: u32,
     pub repay_score: u32,
+    /// Remainder of `(repayment_rate_score + repayment_volume_score) / 2`
+    /// (0 or 1); constrained boolean in Constraint 8.
+    pub repay_rem: u32,
     pub composite: u32,
     // Integer-division quotients (witness-provided, constrained by the circuit)
     pub q_volume: u32,
@@ -113,6 +116,7 @@ impl Default for ScoreWitness {
             repayment_rate_score: 0,
             repayment_volume_score: 0,
             repay_score: 0,
+            repay_rem: 0,
             composite: 0,
             q_volume: 0,
             q_cp: 0,
@@ -196,8 +200,9 @@ impl ScoreWitness {
         };
         let q_rv = q(inputs.total_repaid, 100_000_000)?;
         let repayment_volume_score = q_rv.min(100);
-        let repay_score =
-            to_u32((repayment_rate_score as u64 + repayment_volume_score as u64) / 2)?;
+        let repay_sum = repayment_rate_score as u64 + repayment_volume_score as u64;
+        let repay_score = to_u32(repay_sum / 2)?;
+        let repay_rem = to_u32(repay_sum % 2)?;
 
         let composite = to_u32(
             (vc_score as u64 * inputs.vc_weight as u64
@@ -231,6 +236,7 @@ impl ScoreWitness {
             repayment_rate_score,
             repayment_volume_score,
             repay_score,
+            repay_rem,
             composite,
             q_volume,
             q_cp,
@@ -395,6 +401,7 @@ fn enforce_score_record(
     })?;
     let repay_score =
         UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.repay_score).unwrap_or(0)))?;
+    let repay_rem = UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.repay_rem).unwrap_or(0)))?;
     let composite = UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.composite).unwrap_or(0)))?;
 
     // Integer-division quotients
@@ -548,10 +555,18 @@ fn enforce_score_record(
     prod.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
 
     // ---- Constraint 8: repay_score == (repayment_rate_score + repayment_volume_score) / 2 ----
+    // Integer division with remainder: 2 * repay_score + repay_rem ==
+    // repayment_rate_score + repayment_volume_score, with repay_rem boolean
+    // (0 or 1) so odd sums remain provable (#1353).
     let repay_score_fp = uint32_to_fp(&repay_score);
+    let repay_rem_fp = uint32_to_fp(&repay_rem);
+    // repay_rem * (1 - repay_rem) == 0
+    let one = FpVar::constant(Fr::from(1u32));
+    let rem_boolean = repay_rem_fp.clone() * (one - repay_rem_fp.clone());
+    rem_boolean.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
     let rr_plus_rv = rr_score_fp + rv_score_fp;
     let repay_doubled = repay_score_fp.clone() * FpVar::constant(Fr::from(2u32));
-    repay_doubled.enforce_equal(&rr_plus_rv)?;
+    (repay_doubled + repay_rem_fp).enforce_equal(&rr_plus_rv)?;
 
     // ---- Constraint 9: composite == (vc_score*vc_w + tx_score*tx_w + repay_score*repay_w) / 100 ----
     let vc_weight_fp = uint32_to_fp(&vc_weight);
@@ -822,6 +837,7 @@ mod tests {
             repayment_rate_score: 50,
             repayment_volume_score: 100,
             repay_score: 75,
+            repay_rem: 0,
             composite: 67,
             q_volume: 500,
             q_cp: 2,
@@ -1172,6 +1188,75 @@ mod adversarial_tests {
         let p = threshold_inputs(&w, 600);
         assert!(threshold_satisfied(&w, &p));
         assert!(threshold_proves_and_verifies(&w, &p));
+    }
+
+    /// Issue #1353: odd `repayment_rate_score + repayment_volume_score`
+    /// (70 + 5 = 75) must be provable: repay_score is the floor (37) and
+    /// repay_rem carries the remainder (1).
+    #[test]
+    fn odd_repay_sum_proves_and_verifies() {
+        let inputs = ScoreInputs {
+            vc_points: 50,
+            tx_volume_30d: 50_000_000_000,
+            avg_counterparties: 10,
+            on_time_count: 70,
+            total_count: 100,
+            total_repaid: 500_000_000,
+            vc_weight: 40,
+            tx_weight: 30,
+            repayment_weight: 30,
+            vc_count: 10,
+            last_updated: 1_700_000_000,
+            computed_at_ledger: 1_234_567,
+            stale: false,
+            score_timestamp: 1_700_000_000,
+        };
+        let w = ScoreWitness::from_inputs(&inputs, Fr::from(42u32)).unwrap();
+        assert_eq!(w.repayment_rate_score, 70);
+        assert_eq!(w.repayment_volume_score, 5);
+        assert_eq!(w.repay_score, 37);
+        assert_eq!(w.repay_rem, 1);
+        let p = threshold_inputs(&w, 600);
+        assert!(threshold_satisfied(&w, &p), "odd repay sum must satisfy");
+        assert!(
+            threshold_proves_and_verifies(&w, &p),
+            "odd repay sum must prove and verify"
+        );
+    }
+
+    /// Issue #1353: even sums keep repay_rem == 0 (reference witness:
+    /// 50 + 100 = 150, repay_score 75).
+    #[test]
+    fn even_repay_sum_has_zero_remainder() {
+        let w = reference_witness();
+        assert_eq!(w.repayment_rate_score + w.repayment_volume_score, 150);
+        assert_eq!(w.repay_score, 75);
+        assert_eq!(w.repay_rem, 0);
+        let p = threshold_inputs(&w, 600);
+        assert!(threshold_satisfied(&w, &p));
+        assert!(threshold_proves_and_verifies(&w, &p));
+    }
+
+    /// Issue #1353: repay_rem is constrained boolean. r = 2 (with
+    /// repay_score lowered so 2*74 + 2 == 150 still holds) must be rejected
+    /// by the boolean constraint alone, and r = 1 on an even sum must be
+    /// rejected by the division equation.
+    #[test]
+    fn non_boolean_repay_remainder_is_rejected() {
+        let even = reference_witness();
+        let forged = tampered(&even, |w| {
+            w.repay_score = 74;
+            w.repay_rem = 2;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "repay_rem = 2");
+        let odd_forged = tampered(&even, |w| {
+            w.repay_rem = 1;
+        });
+        assert_rejected(
+            &odd_forged,
+            &threshold_inputs(&odd_forged, 600),
+            "repay_rem = 1 on even sum",
+        );
     }
 
     /// Score of 599 when threshold is 600, with the commitment recomputed over
