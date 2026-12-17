@@ -1158,7 +1158,9 @@ impl CreditOracle {
     ///
     /// Feeder authorization is checked once at the entrypoint. Enforces a maximum
     /// batch size of `MAX_BATCH_SIZE` (50 entries) and updates persistent storage
-    /// and TTL for all subjects.
+    /// and TTL for all subjects. Emits one `TxStatsUpdated` event per entry with
+    /// the same topic/payload schema as `update_tx_stats`, so indexers need only
+    /// one parser for both entrypoints.
     pub fn batch_update_tx_stats(
         env: Env,
         feeder: Address,
@@ -1183,6 +1185,18 @@ impl CreditOracle {
             env.storage()
                 .persistent()
                 .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.events().publish(
+                (
+                    Symbol::new(&env, "TxStatsUpdated"),
+                    entry.subject.clone(),
+                    feeder.clone(),
+                ),
+                (
+                    entry.stats.volume_30d,
+                    entry.stats.tx_count_30d,
+                    entry.stats.avg_counterparties,
+                ),
+            );
         }
         Ok(())
     }
@@ -1234,7 +1248,9 @@ impl CreditOracle {
     /// Record repayments for multiple subjects in one authorized invocation.
     ///
     /// Validates all amounts before writing, and enforces a maximum batch size
-    /// of `MAX_BATCH_SIZE` (50 entries).
+    /// of `MAX_BATCH_SIZE` (50 entries). Emits one `RepaymentRecorded` event per
+    /// entry with the same topic/payload schema as `record_repayment`, so
+    /// indexers need only one parser for both entrypoints.
     pub fn batch_record_repayments(
         env: Env,
         lender: Address,
@@ -1267,13 +1283,12 @@ impl CreditOracle {
         for entry in entries.iter() {
             apply_repayment(&env, &entry, current_version);
             env.events().publish(
-                (symbol_short!("Repay"),),
                 (
-                    lender.clone(),
+                    Symbol::new(&env, "RepaymentRecorded"),
                     entry.subject.clone(),
-                    entry.amount,
-                    entry.on_time,
+                    lender.clone(),
                 ),
+                (entry.amount, entry.on_time),
             );
         }
         if !entries.is_empty() {
@@ -2088,6 +2103,9 @@ impl CreditOracle {
     }
 
     /// Upgrade the contract WASM in-place, preserving address and all stored state.
+    ///
+    /// Emits an `Upgrade` event carrying the new WASM hash, matching the
+    /// identity-oracle and revocation-registry contracts.
     pub fn upgrade(
         env: Env,
         admin: Address,
@@ -2102,7 +2120,10 @@ impl CreditOracle {
             return Err(CreditOracleError::NotAuthorized);
         }
         admin.require_auth();
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
         Ok(())
     }
 
@@ -2271,6 +2292,9 @@ impl CreditOracle {
     /// A positive amount requires `set_dispute_bond_token` to have configured a
     /// token contract first.
     ///
+    /// Emits a `DisputeBondSet` event carrying the new amount (`0` disables
+    /// bonds) so indexers can track the configuration.
+    ///
     /// Auth: admin only.
     pub fn set_dispute_bond(
         env: Env,
@@ -2295,6 +2319,8 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DisputeBondAmount, &amount);
+        env.events()
+            .publish((Symbol::new(&env, "DisputeBondSet"),), amount);
         Ok(())
     }
 
@@ -2311,6 +2337,9 @@ impl CreditOracle {
     /// For XLM, pass the Stellar Asset Contract (SAC) address of the native
     /// asset. Changing the token does not affect bonds already escrowed for
     /// pending disputes, because each bond records the token it was paid in.
+    ///
+    /// Emits a `DisputeBondTokenSet` event carrying the new token address so
+    /// indexers can track the configuration.
     ///
     /// Auth: admin only.
     pub fn set_dispute_bond_token(
@@ -2330,6 +2359,8 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DisputeBondToken, &token);
+        env.events()
+            .publish((Symbol::new(&env, "DisputeBondTokenSet"),), token);
         Ok(())
     }
 
@@ -3880,6 +3911,252 @@ mod tests {
         assert_eq!(event_volume, 5_000_000, "event volume_30d mismatch");
         assert_eq!(event_tx_count, 42, "event tx_count_30d mismatch");
         assert_eq!(event_avg, 7, "event avg_counterparties mismatch");
+    }
+
+    #[test]
+    fn test_batch_update_tx_stats_emits_tx_stats_updated_per_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        let stats1 = TxStats {
+            volume_30d: 5_000_000,
+            tx_count_30d: 42,
+            avg_counterparties: 7,
+        };
+        let stats2 = TxStats {
+            volume_30d: 9_000,
+            tx_count_30d: 3,
+            avg_counterparties: 2,
+        };
+
+        // Reference event from the single-entry entrypoint.
+        env.events().all();
+        client.update_tx_stats(&feeder, &subject1, &stats1);
+        let single_events = env.events().all();
+        assert_eq!(single_events.len(), 1, "expected exactly one event");
+        let (_, single_topics, single_data) = single_events.get(0).unwrap();
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject1.clone(),
+            stats: stats1.clone(),
+        });
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject2.clone(),
+            stats: stats2.clone(),
+        });
+        client.batch_update_tx_stats(&feeder, &entries);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2, "expected one event per batch entry");
+
+        // The first batch event must match the single-entry event exactly:
+        // same topics (name, subject, feeder) and same data payload.
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics, single_topics, "batch topics must match single");
+        let batch_data: (i128, u32, u32) = data
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        let single_payload: (i128, u32, u32) = single_data
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        assert_eq!(batch_data, single_payload, "batch data must match single");
+        assert_eq!(batch_data, (5_000_000, 42, 7));
+
+        // The second entry emits its own event with its subject and stats.
+        let (_, topics2, data2) = events.get(1).unwrap();
+        assert_eq!(topics2.len(), 3);
+        let topic_sym: Symbol = topics2
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "TxStatsUpdated"));
+        let event_subject: Address = topics2
+            .get(1)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("subject topic should be an Address");
+        assert_eq!(event_subject, subject2, "event subject mismatch");
+        let event_feeder: Address = topics2
+            .get(2)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("feeder topic should be an Address");
+        assert_eq!(event_feeder, feeder, "event feeder mismatch");
+        let payload2: (i128, u32, u32) = data2
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        assert_eq!(payload2, (9_000, 3, 2));
+    }
+
+    #[test]
+    fn test_batch_record_repayments_emits_repayment_recorded_per_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let lender = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_lender(&admin, &lender);
+
+        // Reference event from the single-entry entrypoint.
+        env.events().all();
+        client.record_repayment(&lender, &subject1, &1_000, &true);
+        let single_events = env.events().all();
+        assert_eq!(single_events.len(), 1, "expected exactly one event");
+        let (_, single_topics, single_data) = single_events.get(0).unwrap();
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(RepaymentEntry {
+            subject: subject1.clone(),
+            amount: 1_000,
+            on_time: true,
+        });
+        entries.push_back(RepaymentEntry {
+            subject: subject2.clone(),
+            amount: 2_500,
+            on_time: false,
+        });
+        client.batch_record_repayments(&lender, &entries);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2, "expected one event per batch entry");
+
+        // The first batch event must match the single-entry event exactly:
+        // same topics (name, subject, lender) and same data payload. In
+        // particular the legacy `Repay` topic must no longer be emitted.
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics, single_topics, "batch topics must match single");
+        let batch_data: (i128, bool) = data
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        let single_payload: (i128, bool) = single_data
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        assert_eq!(batch_data, single_payload, "batch data must match single");
+        assert_eq!(batch_data, (1_000, true));
+
+        // The second entry emits its own event with its subject and payload.
+        let (_, topics2, data2) = events.get(1).unwrap();
+        assert_eq!(topics2.len(), 3);
+        let topic_sym: Symbol = topics2
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "RepaymentRecorded"));
+        let event_subject: Address = topics2
+            .get(1)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("subject topic should be an Address");
+        assert_eq!(event_subject, subject2, "event subject mismatch");
+        let event_lender: Address = topics2
+            .get(2)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("lender topic should be an Address");
+        assert_eq!(event_lender, lender, "event lender mismatch");
+        let payload2: (i128, bool) = data2
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        assert_eq!(payload2, (2_500, false));
+    }
+
+    #[test]
+    fn test_set_dispute_bond_and_token_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+
+        // `events().all()` only returns the last invocation's events, so
+        // capture each setter's event separately.
+        env.events().all();
+        client.set_dispute_bond_token(&admin, &token_id);
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics.len(), 1);
+        let topic_sym: Symbol = topics
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "DisputeBondTokenSet"));
+        let event_token: Address = data
+            .try_into_val(&env)
+            .expect("data should be the token Address");
+        assert_eq!(event_token, token_id, "event token mismatch");
+
+        client.set_dispute_bond(&admin, &100);
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        let (_, topics, data) = events.get(0).unwrap();
+        assert_eq!(topics.len(), 1);
+        let topic_sym: Symbol = topics
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "DisputeBondSet"));
+        let event_amount: i128 = data.try_into_val(&env).expect("data should be i128");
+        assert_eq!(event_amount, 100, "event amount mismatch");
+    }
+
+    #[test]
+    fn test_upgrade_emits_wasm_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Soroban SDK doctest contract, used as a valid upgrade target
+        // (same fixture the identity-oracle upgrade test uses).
+        let wasm = include_bytes!("../../identity-oracle/test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+
+        env.events().all();
+        client.upgrade(&admin, &hash);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        let (id, topics, data) = events.get(0).unwrap();
+        assert_eq!(id, contract_id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(emitted, hash);
     }
 
     #[test]
