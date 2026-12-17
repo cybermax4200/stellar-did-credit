@@ -125,6 +125,10 @@ pub enum IdentityOracleError {
     /// The subject's anchor list has reached the maximum total number of
     /// entries (active plus revoked) allowed.
     TotalVCLimitReached = 16,
+    /// The subject's identity has been deactivated.
+    SubjectDeactivated = 17,
+    /// The batch exceeds the maximum allowed batch size.
+    BatchTooLarge = 18,
 }
 
 /// Maximum number of active (non-revoked) VCs a subject can have anchored.
