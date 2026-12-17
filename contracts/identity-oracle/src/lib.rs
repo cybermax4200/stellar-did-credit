@@ -1619,6 +1619,15 @@ impl IdentityOracle {
         if vc_hashes.len() > MAX_VERIFY_BATCH_SIZE {
             return Err(IdentityOracleError::BatchTooLarge);
         }
+        // Match `verify_vc`: a deactivated subject verifies nothing, even
+        // if legacy records were never marked revoked.
+        if Self::is_deactivated(env.clone(), subject.clone()) {
+            let mut results = Vec::new(&env);
+            for _ in vc_hashes.iter() {
+                results.push_back(false);
+            }
+            return Ok(results);
+        }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
             .storage()
