@@ -98,6 +98,10 @@ pub enum CreditOracleError {
     InvalidDisputeTimeout = 22,
     /// The dispute's review timeout has not elapsed yet.
     DisputeNotExpired = 23,
+    /// Withdrawal amount must be positive.
+    ForfeitedBondAmountInvalid = 24,
+    /// Requested amount exceeds the forfeited balance for the token.
+    ForfeitedBondsInsufficient = 25,
 }
 
 /// Weights used in credit score calculation.
@@ -237,6 +241,18 @@ impl IdentityOracleClient {
                 subject.clone().into_val(env),
                 vc_hash.clone().into_val(env)
             ],
+        )
+    }
+
+    /// Read the issuer trust tier in basis points (100 = 1x, 200 = 2x, 300 = 3x).
+    ///
+    /// Matches `identity-oracle`'s `get_issuer_tier(issuer)`, which defaults to
+    /// `100` (1x) when no tier has been set for the issuer (issue #1324).
+    pub fn get_issuer_tier(env: &Env, contract_id: &Address, issuer: &Address) -> u32 {
+        env.invoke_contract(
+            contract_id,
+            &Symbol::new(env, "get_issuer_tier"),
+            soroban_sdk::vec![env, issuer.clone().into_val(env)],
         )
     }
 }

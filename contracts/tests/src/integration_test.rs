@@ -8,7 +8,8 @@ mod tests {
     use governance::{Governance, GovernanceClient, GovernanceError};
     use identity_oracle::{IdentityOracle, IdentityOracleClient, IdentityOracleError};
     use revocation_registry::{
-        RevocationReason, RevocationRegistry, RevocationRegistryClient, RevocationRegistryError,
+        BatchRevocationEntry, RevocationReason, RevocationRegistry, RevocationRegistryClient,
+        RevocationRegistryError,
     };
     use soroban_sdk::{
         contract, contractimpl, symbol_short,
@@ -4472,5 +4473,181 @@ mod tests {
         );
         env.ledger().set_timestamp(2_000_000 + ninety_days + 1);
         assert!(credit.is_score_expired(&subject, &ninety_days));
+    }
+
+    #[test]
+    fn test_batch_revoke_with_subjects_syncs_identity_oracle_and_score_staleness() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let revocation_id = env.register(RevocationRegistry, ());
+        let credit_id = env.register(CreditOracle, ());
+
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let revocation = RevocationRegistryClient::new(&env, &revocation_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        revocation.initialize(&admin);
+        credit.initialize(&admin);
+
+        identity.set_revocation_registry(&revocation_id);
+        revocation.set_identity_oracle(&identity_id);
+        credit.set_identity_oracle(&admin, &identity_id);
+
+        let issuer = Address::generate(&env);
+        identity.register_issuer(&issuer);
+
+        let subject_a = Address::generate(&env);
+        let subject_b = Address::generate(&env);
+        identity.anchor_did(&subject_a, &test_cid(&env));
+        identity.anchor_did(&subject_b, &test_cid(&env));
+
+        let vc1 = BytesN::from_array(&env, &[61u8; 32]);
+        let vc2 = BytesN::from_array(&env, &[62u8; 32]);
+        let vc3 = BytesN::from_array(&env, &[63u8; 32]);
+        identity.anchor_vc(&issuer, &subject_a, &vc1);
+        identity.anchor_vc(&issuer, &subject_a, &vc2);
+        identity.anchor_vc(&issuer, &subject_b, &vc3);
+
+        assert_eq!(identity.get_active_vc_count(&subject_a), 2);
+        assert_eq!(identity.get_active_vc_count(&subject_b), 1);
+
+        let initial_ledger = 100u32;
+        env.ledger().set_sequence_number(initial_ledger);
+        credit.compute_score(&subject_a);
+        let score_before = credit.get_score(&subject_a).unwrap();
+        assert!(!score_before.stale);
+
+        let revoke_ledger = initial_ledger + 5;
+        env.ledger().set_sequence_number(revoke_ledger);
+
+        let entries = soroban_sdk::vec![
+            &env,
+            BatchRevocationEntry {
+                subject: subject_a.clone(),
+                vc_hash: vc1.clone(),
+                reason: RevocationReason::KeyCompromise as u32,
+            },
+            BatchRevocationEntry {
+                subject: subject_b.clone(),
+                vc_hash: vc3.clone(),
+                reason: RevocationReason::Superseded as u32,
+            },
+        ];
+        revocation.batch_revoke_with_subjects(&issuer, &entries);
+
+        assert!(revocation.is_revoked(&vc1));
+        assert!(!revocation.is_revoked(&vc2));
+        assert!(revocation.is_revoked(&vc3));
+        assert_eq!(
+            revocation.get_revocation_reason(&vc1),
+            Some(RevocationReason::KeyCompromise as u32)
+        );
+        assert_eq!(
+            revocation.get_revocation_reason(&vc3),
+            Some(RevocationReason::Superseded as u32)
+        );
+
+        assert!(!identity.verify_vc(&subject_a, &vc1));
+        assert!(identity.verify_vc(&subject_a, &vc2));
+        assert!(!identity.verify_vc(&subject_b, &vc3));
+
+        assert_eq!(identity.get_active_vc_count(&subject_a), 1);
+        assert_eq!(identity.get_active_vc_count(&subject_b), 0);
+        assert!(identity.is_verified(&subject_a));
+        assert!(!identity.is_verified(&subject_b));
+
+        assert_eq!(
+            identity.list_revoked_for_subject(&subject_a),
+            soroban_sdk::vec![&env, vc1]
+        );
+        assert_eq!(
+            identity.list_revoked_for_subject(&subject_b),
+            soroban_sdk::vec![&env, vc3]
+        );
+
+        assert_eq!(
+            identity.get_last_state_change_ledger(&subject_a),
+            Some(revoke_ledger)
+        );
+        assert_eq!(
+            identity.get_last_state_change_ledger(&subject_b),
+            Some(revoke_ledger)
+        );
+        assert_eq!(identity.get_protocol_stats().total_vcs_revoked, 2);
+
+        let score_after = credit.get_score(&subject_a).unwrap();
+        assert!(score_after.stale);
+    }
+
+    #[test]
+    fn test_batch_revoke_with_subjects_unknown_vc_rolls_back_and_rejects_untrusted() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let revocation_id = env.register(RevocationRegistry, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let revocation = RevocationRegistryClient::new(&env, &revocation_id);
+
+        let admin = Address::generate(&env);
+        identity.initialize(&admin);
+        revocation.initialize(&admin);
+        identity.set_revocation_registry(&revocation_id);
+        revocation.set_identity_oracle(&identity_id);
+
+        let issuer = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let subject = Address::generate(&env);
+        identity.register_issuer(&issuer);
+
+        let anchored_vc = BytesN::from_array(&env, &[71u8; 32]);
+        let unknown_vc = BytesN::from_array(&env, &[72u8; 32]);
+        identity.anchor_vc(&issuer, &subject, &anchored_vc);
+
+        assert_eq!(
+            revocation.try_batch_revoke_with_subjects(
+                &attacker,
+                &soroban_sdk::vec![
+                    &env,
+                    BatchRevocationEntry {
+                        subject: subject.clone(),
+                        vc_hash: anchored_vc.clone(),
+                        reason: RevocationReason::AffiliationChanged as u32,
+                    }
+                ],
+            ),
+            Err(Ok(RevocationRegistryError::NotAuthorized))
+        );
+
+        let res = revocation.try_batch_revoke_with_subjects(
+            &issuer,
+            &soroban_sdk::vec![
+                &env,
+                BatchRevocationEntry {
+                    subject: subject.clone(),
+                    vc_hash: anchored_vc.clone(),
+                    reason: RevocationReason::KeyCompromise as u32,
+                },
+                BatchRevocationEntry {
+                    subject: subject.clone(),
+                    vc_hash: unknown_vc.clone(),
+                    reason: RevocationReason::Superseded as u32,
+                },
+            ],
+        );
+        assert!(
+            res.is_err(),
+            "batch containing unknown VC must fail when identity-oracle is linked"
+        );
+        assert!(!revocation.is_revoked(&anchored_vc));
+        assert!(!revocation.is_revoked(&unknown_vc));
+        assert_eq!(revocation.get_revocation_count(&issuer), 0);
+        assert!(identity.verify_vc(&subject, &anchored_vc));
+        assert_eq!(identity.get_active_vc_count(&subject), 1);
+        assert_eq!(identity.get_protocol_stats().total_vcs_revoked, 0);
     }
 }
