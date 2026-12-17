@@ -1528,9 +1528,11 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        let tier_key = DataKey::IssuerTier(issuer.clone());
+        env.storage().persistent().set(&tier_key, &weight_bps);
         env.storage()
             .persistent()
-            .set(&DataKey::IssuerTier(issuer.clone()), &weight_bps);
+            .extend_ttl(&tier_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
         env.events()
             .publish((symbol_short!("IssTier"),), (issuer, weight_bps));
         Ok(())
