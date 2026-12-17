@@ -145,6 +145,10 @@ pub enum DataKey {
     DisputeTimeoutLedgers,
     /// Escrowed bond paid for a specific pending dispute
     DisputeBond(Address, Symbol),
+    /// Forfeited dispute bonds per token (bond tokens locked in the contract
+    /// when a dispute is rejected). Withdrawable only by the admin via
+    /// `withdraw_forfeited_bonds`. Keyed by token address.
+    ForfeitedBonds(Address),
     /// Bond amount (in `DisputeBondToken`) required to file a dispute.
     /// Zero (the default) disables bonds.
     DisputeBondAmount,
@@ -1631,18 +1635,9 @@ impl CreditOracle {
             );
 
             for record in identity_vcs.iter() {
-                let is_verified = env.invoke_contract::<bool>(
-                    &identity_oracle_id,
-                    &Symbol::new(&env, "verify_vc"),
-                    soroban_sdk::vec![
-                        &env,
-                        subject.clone().into_val(&env),
-                        record.vc_hash.clone().into_val(&env)
-                    ],
-                );
-                if !is_verified {
-                    continue;
-                }
+                // Issue #1325: `get_vc_details` already returns only active,
+                // non-revoked VCs, so the per-VC `verify_vc` cross-contract call
+                // is redundant and removed here.
                 vc_count += 1;
                 let vc_type = IdentityOracleClient::get_vc_credential_type(
                     &env,
@@ -2237,12 +2232,14 @@ impl CreditOracle {
             .persistent()
             .get::<_, DisputeBondRecord>(&bond_key)
         {
+            // Checks-Effects-Interactions: remove the escrow record before
+            // transferring tokens to prevent reentrancy drain (issue #1319).
+            env.storage().persistent().remove(&bond_key);
             token::TokenClient::new(&env, &bond.token).transfer(
                 &env.current_contract_address(),
                 &bond.depositor,
                 &bond.amount,
             );
-            env.storage().persistent().remove(&bond_key);
         }
 
         record.status = DisputeStatus::Expired;
@@ -2536,14 +2533,29 @@ impl CreditOracle {
             .persistent()
             .get::<_, DisputeBondRecord>(&bond_key)
         {
+            // Checks-Effects-Interactions: remove the escrow record before
+            // transferring tokens to prevent reentrancy drain (issue #1319).
+            env.storage().persistent().remove(&bond_key);
             if accepted {
                 token::TokenClient::new(&env, &bond.token).transfer(
                     &env.current_contract_address(),
                     &bond.depositor,
                     &bond.amount,
                 );
+            } else {
+                // Forfeit the bond: track it per token so the admin can withdraw
+                // it later via `withdraw_forfeited_bonds` (issue #1320).
+                let forfeited_key = DataKey::ForfeitedBonds(bond.token.clone());
+                let current: i128 = env
+                    .storage()
+                    .persistent()
+                    .get(&forfeited_key)
+                    .unwrap_or(0);
+                env.storage().persistent().set(
+                    &forfeited_key,
+                    &(current.checked_add(bond.amount).expect("forfeited bonds overflow")),
+                );
             }
-            env.storage().persistent().remove(&bond_key);
         }
 
         let mut stats = load_dispute_stats(&env);
@@ -2573,6 +2585,62 @@ impl CreditOracle {
             env.events()
                 .publish((symbol_short!("DsptRjct"),), (subject, input_key));
         }
+        Ok(())
+    }
+
+    /// Withdraw forfeited dispute bonds from the contract treasury.
+    ///
+    /// Only the contract admin may call this. The `amount` must be positive
+    /// and must not exceed the forfeited balance for `token`. On success the
+    /// forfeited balance is decremented, the tokens are transferred to
+    /// `recipient`, and a `BondWithdrawn` event is emitted.
+    ///
+    /// Active escrowed bonds (pending disputes) can never be withdrawn through
+    /// this entrypoint; only bonds already forfeited by a rejected dispute are
+    /// eligible (issue #1320).
+    pub fn withdraw_forfeited_bonds(
+        env: Env,
+        admin: Address,
+        token: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<(), CreditOracleError> {
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != stored_admin {
+            return Err(CreditOracleError::NotAuthorized);
+        }
+        admin.require_auth();
+        if amount <= 0 {
+            return Err(CreditOracleError::ForfeitedBondAmountInvalid);
+        }
+        let forfeited_key = DataKey::ForfeitedBonds(token.clone());
+        let current: i128 = env
+            .storage()
+            .persistent()
+            .get(&forfeited_key)
+            .unwrap_or(0);
+        if amount > current {
+            return Err(CreditOracleError::ForfeitedBondsInsufficient);
+        }
+        let remaining = current.checked_sub(amount).expect("subtraction checked above");
+        if remaining == 0 {
+            env.storage().persistent().remove(&forfeited_key);
+        } else {
+            env.storage().persistent().set(&forfeited_key, &remaining);
+        }
+        token::TokenClient::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &amount,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "BondWithdrawn"),),
+            (token, recipient, amount),
+        );
         Ok(())
     }
 
