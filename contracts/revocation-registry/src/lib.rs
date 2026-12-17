@@ -620,6 +620,11 @@ impl RevocationRegistry {
             PERS_TTL_THRESHOLD,
             PERS_TTL_EXTEND,
         );
+        env.storage().persistent().extend_ttl(
+            &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
+            PERS_TTL_THRESHOLD,
+            PERS_TTL_EXTEND,
+        );
 
         let count_key = RevocationKey::IssuerRevokedCount(issuer.clone());
         let mut count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
@@ -719,16 +724,35 @@ impl RevocationRegistry {
             }
         }
 
-        finalize_batch_revocation(
-            &env,
-            &issuer,
-            &count_key,
-            count,
-            list_modified,
-            vc_hashes.len(),
-        );
-        Ok(())
-    }
+            env.storage()
+                .persistent()
+                .set(&RevocationKey::Status(vc_hash.clone()), &true);
+            env.storage()
+                .persistent()
+                .set(&RevocationKey::IssuerOfVC(vc_hash.clone()), &issuer);
+            env.storage()
+                .persistent()
+                .set(&RevocationKey::RevocationReason(vc_hash.clone()), &0u32);
+            env.storage().persistent().extend_ttl(
+                &RevocationKey::Status(vc_hash.clone()),
+                PERS_TTL_THRESHOLD,
+                PERS_TTL_EXTEND,
+            );
+            env.storage().persistent().extend_ttl(
+                &RevocationKey::IssuerOfVC(vc_hash.clone()),
+                PERS_TTL_THRESHOLD,
+                PERS_TTL_EXTEND,
+            );
+            env.storage().persistent().extend_ttl(
+                &RevocationKey::RevocationReason(vc_hash.clone()),
+                PERS_TTL_THRESHOLD,
+                PERS_TTL_EXTEND,
+            );
+            env.storage().persistent().extend_ttl(
+                &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
+                PERS_TTL_THRESHOLD,
+                PERS_TTL_EXTEND,
+            );
 
     /// Batch-revoke credentials with per-entry subject addresses and reason codes (`0..=4`).
     ///
