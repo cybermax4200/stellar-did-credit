@@ -5,8 +5,8 @@
 //! update the credit-oracle's scoring weights through a community vote.
 use credit_oracle_types::{CreditOracleClient, CreditOracleError, ScoringWeights};
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String,
-    Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    String, Symbol, Vec,
 };
 
 /// Error types for the governance contract.
@@ -43,7 +43,9 @@ pub enum GovernanceError {
     ProposalAlreadyCancelled = 14,
     /// The credit-oracle has no pending weights to apply.
     NoPendingWeights = 15,
-    /// The credit-oracle is paused and cannot apply weights.
+    /// The contract is paused; proposal creation, voting, and execution are
+    /// blocked. Also returned when the credit-oracle is paused and cannot
+    /// apply weights.
     ContractPaused = 16,
     /// The vote would overflow the proposal's tally.
     VoteTallyOverflow = 17,
@@ -57,6 +59,8 @@ pub enum GovernanceError {
     VoterBatchTooLarge = 21,
     /// Proposal metadata CID is empty or exceeds the maximum length (128 bytes).
     InvalidMetadataCid = 22,
+    /// No pending admin proposal exists for `accept_admin` to accept.
+    NoPendingAdmin = 23,
 }
 
 /// Maximum allowed length in bytes for a proposal metadata CID/URI.
@@ -106,6 +110,10 @@ pub enum DataKey {
     /// Amount of weight already used by voter in a specific proposal.
     VoteWeightUsed(u64, Address),
     TotalRegisteredWeight,
+    /// Pending contract admin address for two-step transfer.
+    PendingAdmin,
+    /// Whether proposal creation, voting, and execution are paused.
+    Paused,
 }
 
 /// Instance-storage TTL bump constants.
@@ -215,6 +223,60 @@ fn extend_proposal_ttl(env: &Env, proposal_id: u64) {
     }
 }
 
+/// Extend the instance-storage TTL using the shared bump constants.
+///
+/// Called by every mutating entrypoint (and by `maintain_storage`) so the
+/// critical instance configuration (`Admin`, `CreditOracle`,
+/// `QuorumRequired`, `NextProposalId`, `Paused`, `PendingAdmin`) does not
+/// expire on an idle contract. Persistent entries (proposals, voter
+/// weights) carry their own TTL extensions on their write paths, matching
+/// `identity-oracle`/`revocation-registry`, whose `maintain_storage` also
+/// extends instance storage only.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+/// Verify `admin` is the stored admin and that it authorized this call.
+///
+/// This is the same stored-admin check the existing admin entrypoints
+/// (`set_quorum`, `register_voter`, ...) perform inline; new admin
+/// entrypoints share it through this helper instead of duplicating it.
+fn require_admin(env: &Env, admin: &Address) -> Result<(), GovernanceError> {
+    let stored_admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(GovernanceError::NotAuthorized)?;
+    if admin != &stored_admin {
+        return Err(GovernanceError::NotAuthorized);
+    }
+    admin.require_auth();
+    Ok(())
+}
+
+/// Return `ContractPaused` while the contract is paused.
+///
+/// Pause scope is exactly the proposal lifecycle named in issue #1345:
+/// `create_proposal`, `vote`, and `execute`. Admin and safety operations
+/// (pause/unpause, admin transfer, upgrade, `maintain_storage`, voter and
+/// quorum configuration, cancel/veto) deliberately remain available while
+/// paused so the contract can always be recovered, upgraded, or kept alive
+/// during an incident.
+fn ensure_not_paused(env: &Env) -> Result<(), GovernanceError> {
+    if env
+        .storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+    {
+        Err(GovernanceError::ContractPaused)
+    } else {
+        Ok(())
+    }
+}
+
 #[contractimpl]
 impl Governance {
     /// Initialize the governance contract.
@@ -260,9 +322,7 @@ impl Governance {
         env.storage()
             .instance()
             .set(&DataKey::QuorumRequired, &quorum_required);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        extend_instance_ttl(&env);
 
         // Issue #665: emit an Initialized event so off-chain indexers can
         // observe governance deployment before the first admin action.
@@ -309,6 +369,7 @@ impl Governance {
             .set(&DataKey::QuorumRequired, &quorum_required);
         env.storage().instance().remove(&DataKey::QuorumPercent);
         env.storage().instance().remove(&DataKey::QuorumBps);
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -335,6 +396,7 @@ impl Governance {
             .instance()
             .set(&DataKey::QuorumPercent, &percent);
         env.storage().instance().remove(&DataKey::QuorumBps);
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -367,6 +429,7 @@ impl Governance {
             .instance()
             .set(&DataKey::QuorumBps, &quorum_bps);
         env.storage().instance().remove(&DataKey::QuorumPercent);
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -392,6 +455,7 @@ impl Governance {
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Guardian, &guardian);
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -443,6 +507,7 @@ impl Governance {
         execution_delay_ledgers: u32,
         metadata_cid: String,
     ) -> Result<u64, GovernanceError> {
+        ensure_not_paused(&env)?;
         proposer.require_auth();
         if !weights.is_valid() {
             return Err(GovernanceError::InvalidWeights);
@@ -527,6 +592,7 @@ impl Governance {
         env.storage()
             .instance()
             .set(&DataKey::NextProposalId, &(id + 1));
+        extend_instance_ttl(&env);
 
         env.events()
             .publish((symbol_short!("PropCreat"), id), (proposer, expiry_ledger, metadata_cid));
@@ -549,6 +615,7 @@ impl Governance {
         vote_for: bool,
         vote_weight: i128,
     ) -> Result<(), GovernanceError> {
+        ensure_not_paused(&env)?;
         voter.require_auth();
 
         if vote_weight <= 0 {
@@ -636,6 +703,7 @@ impl Governance {
         // Store updated proposal
         env.storage().persistent().set(&proposal_key, &proposal);
         extend_proposal_ttl(&env, proposal_id);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("Voted"), proposal_id),
@@ -660,6 +728,7 @@ impl Governance {
     /// credit-oracle's timelock expires (approximately 24 hours / 17,280 ledgers)
     /// to finalize the weight change.
     pub fn execute(env: Env, proposal_id: u64) -> Result<(), GovernanceError> {
+        ensure_not_paused(&env)?;
         let proposal_key = DataKey::Proposal(proposal_id);
         let mut proposal: GovernanceProposal = env
             .storage()
@@ -717,6 +786,7 @@ impl Governance {
         proposal.executed = true;
         env.storage().persistent().set(&proposal_key, &proposal);
         extend_proposal_ttl(&env, proposal_id);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("PropExec"), proposal_id),
@@ -760,6 +830,7 @@ impl Governance {
 
         // No-op if proposal not executed
         if !proposal.executed {
+            extend_instance_ttl(&env);
             return Ok(());
         }
 
@@ -769,6 +840,8 @@ impl Governance {
                 .persistent()
                 .remove(&DataKey::VoteWeightUsed(proposal_id, voter.clone()));
         }
+
+        extend_instance_ttl(&env);
 
         env.events()
             .publish((symbol_short!("VCln"), proposal_id), voters.len());
@@ -794,6 +867,7 @@ impl Governance {
 
         match CreditOracleClient::apply_weights(&env, &credit_oracle_addr) {
             Ok(()) => {
+                extend_instance_ttl(&env);
                 env.events()
                     .publish((symbol_short!("WtApplied"),), env.ledger().sequence());
                 Ok(())
@@ -828,6 +902,7 @@ impl Governance {
             &credit_oracle_addr,
             &env.current_contract_address(),
         );
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -858,6 +933,7 @@ impl Governance {
         for entry in entries.iter() {
             set_voter_weight(&env, entry.voter, entry.weight, true);
         }
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -888,6 +964,7 @@ impl Governance {
         for entry in entries.iter() {
             set_voter_weight(&env, entry.voter, entry.weight, false);
         }
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -942,6 +1019,8 @@ impl Governance {
             &DataKey::TotalRegisteredWeight,
             &(total - old_weight + weight),
         );
+
+        extend_instance_ttl(&env);
 
         env.events()
             .publish((symbol_short!("VoterReg"), voter.clone()), weight);
@@ -1005,6 +1084,8 @@ impl Governance {
             &(total - old_weight + weight),
         );
 
+        extend_instance_ttl(&env);
+
         env.events()
             .publish((symbol_short!("VoterUpd"), voter.clone()), weight);
 
@@ -1050,6 +1131,8 @@ impl Governance {
         env.storage()
             .instance()
             .set(&DataKey::TotalRegisteredWeight, &(total - old_weight));
+
+        extend_instance_ttl(&env);
 
         env.events()
             .publish((symbol_short!("VoterDer"), voter.clone()), ());
@@ -1203,6 +1286,7 @@ impl Governance {
         proposal.cancelled = true;
         env.storage().persistent().set(&proposal_key, &proposal);
         extend_proposal_ttl(&env, proposal_id);
+        extend_instance_ttl(&env);
 
         env.events()
             .publish((symbol_short!("PropCanc"), proposal_id), canceller);
@@ -1273,6 +1357,7 @@ impl Governance {
             PERS_TTL_THRESHOLD,
             PERS_TTL_EXTEND,
         );
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (Symbol::new(&env, "ProposalVetoed"), proposal_id),
@@ -1288,6 +1373,137 @@ impl Governance {
             .persistent()
             .get(&DataKey::VetoReason(proposal_id))
     }
+
+    /// Pause proposal creation, voting, and execution.
+    ///
+    /// Admin and safety operations remain available while paused; see
+    /// `ensure_not_paused` for the exact pause scope.
+    ///
+    /// Auth: `admin` must equal the stored admin and sign the transaction.
+    pub fn pause(env: Env, admin: Address) -> Result<(), GovernanceError> {
+        require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        extend_instance_ttl(&env);
+        env.events().publish((symbol_short!("Paused"),), ());
+        Ok(())
+    }
+
+    /// Resume proposal creation, voting, and execution.
+    ///
+    /// Auth: `admin` must equal the stored admin and sign the transaction.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), GovernanceError> {
+        require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        extend_instance_ttl(&env);
+        env.events().publish((symbol_short!("Unpaused"),), ());
+        Ok(())
+    }
+
+    /// Returns true if the contract is paused.
+    ///
+    /// Returns `false` before `pause` has ever been called (the `Paused` key
+    /// is simply absent from instance storage).
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Propose a new contract admin (step 1 of two-step admin transfer).
+    ///
+    /// Stores `new_admin` under `DataKey::PendingAdmin` in instance storage.
+    /// The transfer only completes once `new_admin` calls `accept_admin`;
+    /// proposing again replaces any previous pending admin.
+    ///
+    /// Auth: `admin` must equal the stored admin and sign the transaction.
+    pub fn propose_new_admin(
+        env: Env,
+        admin: Address,
+        new_admin: Address,
+    ) -> Result<(), GovernanceError> {
+        require_admin(&env, &admin)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        extend_instance_ttl(&env);
+        env.events()
+            .publish((symbol_short!("AdProp"),), (admin, new_admin));
+        Ok(())
+    }
+
+    /// Accept a pending admin proposal (step 2 of two-step admin transfer).
+    ///
+    /// Reads `DataKey::PendingAdmin` from instance storage and verifies that
+    /// `new_admin` matches, then promotes `new_admin` to `DataKey::Admin`
+    /// and clears the pending entry. The previous admin loses all admin
+    /// rights as soon as this succeeds.
+    ///
+    /// Errors: `NoPendingAdmin` if no transfer is pending, `NotAuthorized`
+    /// if `new_admin` is not the pending admin.
+    ///
+    /// Auth: the proposed `new_admin` address must sign the transaction.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), GovernanceError> {
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        match pending {
+            Some(p) => {
+                if p != new_admin {
+                    return Err(GovernanceError::NotAuthorized);
+                }
+            }
+            None => return Err(GovernanceError::NoPendingAdmin),
+        }
+        new_admin.require_auth();
+        let previous: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(GovernanceError::NotAuthorized)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        extend_instance_ttl(&env);
+        env.events()
+            .publish((symbol_short!("AdAccept"),), (previous, new_admin));
+        Ok(())
+    }
+
+    /// Upgrade the contract WASM in-place, preserving address and all stored state.
+    ///
+    /// Auth: `admin` must equal the stored admin and sign the transaction.
+    pub fn upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+    ) -> Result<(), GovernanceError> {
+        require_admin(&env, &admin)?;
+        extend_instance_ttl(&env);
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
+        Ok(())
+    }
+
+    /// Extend instance storage TTL so critical configuration does not
+    /// expire on an idle contract.
+    ///
+    /// Instance storage only, matching `identity-oracle` and
+    /// `revocation-registry`: persistent entries (proposals, voter weights)
+    /// already have their TTLs extended on their own write paths. Callable
+    /// while paused, so a long pause cannot let the instance entry expire.
+    ///
+    /// Auth: the stored admin must sign the transaction (admin-only, as in
+    /// the other contracts and `docs/architecture.md`).
+    pub fn maintain_storage(env: Env) -> Result<(), GovernanceError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(GovernanceError::NotAuthorized)?;
+        admin.require_auth();
+        extend_instance_ttl(&env);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1295,8 +1511,8 @@ mod tests {
     use super::*;
     use credit_oracle::{CreditOracle, CreditOracleClient};
     use soroban_sdk::{
-        testutils::{Address as _, Events, Ledger},
-        Env, TryIntoVal,
+        testutils::{storage::Instance as _, Address as _, Events, Ledger},
+        Env, IntoVal, TryIntoVal,
     };
 
     fn test_cid(env: &Env) -> String {
@@ -3234,5 +3450,203 @@ mod tests {
         }
 
         assert!(found_event, "ProposalCreated event with metadata_cid must be emitted");
+    }
+
+    fn valid_weights() -> ScoringWeights {
+        ScoringWeights {
+            vc_weight: 50,
+            tx_weight: 20,
+            repayment_weight: 30,
+        }
+    }
+
+    /// Register credit-oracle + governance and initialize both.
+    /// Returns `(admin, credit_oracle_id, gov_id)`.
+    fn setup_governance(env: &Env, quorum_required: i128) -> (Address, Address, Address) {
+        let admin = Address::generate(env);
+        let credit_oracle_id = env.register(CreditOracle, ());
+        CreditOracleClient::new(env, &credit_oracle_id).initialize(&admin);
+        let gov_id = env.register(Governance, ());
+        let gov_client = GovernanceClient::new(env, &gov_id);
+        gov_client.initialize(&admin, &credit_oracle_id, &quorum_required);
+        // Governance must administer the credit-oracle for `execute` to
+        // propose weights on it (same handover as the execute tests above).
+        CreditOracleClient::new(env, &credit_oracle_id).propose_new_admin(&gov_id);
+        gov_client.accept_oracle_admin();
+        (admin, credit_oracle_id, gov_id)
+    }
+
+    #[test]
+    fn test_maintain_storage_extends_instance_ttl_and_requires_admin_auth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
+        let client = GovernanceClient::new(&env, &gov_id);
+
+        // Age the instance entry until its remaining TTL drops below the
+        // bump threshold, then verify maintain_storage restores it.
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number += INSTANCE_BUMP_AMOUNT - INSTANCE_BUMP_THRESHOLD + 1;
+        });
+        let ttl_before = env.as_contract(&gov_id, || env.storage().instance().get_ttl());
+        assert!(ttl_before < INSTANCE_BUMP_THRESHOLD);
+
+        client.maintain_storage();
+
+        let ttl_after = env.as_contract(&gov_id, || env.storage().instance().get_ttl());
+        assert_eq!(ttl_after, INSTANCE_BUMP_AMOUNT);
+
+        // Admin-only, as in identity-oracle/revocation-registry: with no
+        // authorization mocked, the stored admin's require_auth fails.
+        env.mock_auths(&[]);
+        assert!(client.try_maintain_storage().is_err());
+    }
+
+    #[test]
+    fn test_pause_blocks_create_proposal_vote_and_execute_and_unpause_restores() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
+        let client = GovernanceClient::new(&env, &gov_id);
+
+        let proposer = Address::generate(&env);
+        let voter = Address::generate(&env);
+        client.register_voter(&admin, &voter, &100);
+        let proposal_id =
+            client.create_proposal(&proposer, &valid_weights(), &100, &0, &test_cid(&env));
+        client.vote(&voter, &proposal_id, &true, &50);
+        assert!(!client.is_paused());
+
+        client.pause(&admin);
+        assert!(client.is_paused());
+        assert_eq!(
+            client.try_create_proposal(&proposer, &valid_weights(), &100, &0, &test_cid(&env)),
+            Err(Ok(GovernanceError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_vote(&voter, &proposal_id, &true, &50),
+            Err(Ok(GovernanceError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_execute(&proposal_id),
+            Err(Ok(GovernanceError::ContractPaused))
+        );
+
+        client.unpause(&admin);
+        assert!(!client.is_paused());
+
+        // All three entrypoints work again after unpausing.
+        client.vote(&voter, &proposal_id, &true, &50);
+        client.create_proposal(&proposer, &valid_weights(), &100, &0, &test_cid(&env));
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number += 101;
+        });
+        client.execute(&proposal_id);
+        assert!(client.get_proposal(&proposal_id).unwrap().executed);
+    }
+
+    #[test]
+    fn test_non_admin_pause_unpause_propose_and_upgrade_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
+        let client = GovernanceClient::new(&env, &gov_id);
+        let other = Address::generate(&env);
+
+        assert_eq!(
+            client.try_pause(&other),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        assert!(!client.is_paused());
+
+        client.pause(&admin);
+        assert_eq!(
+            client.try_unpause(&other),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        assert!(client.is_paused());
+        client.unpause(&admin);
+
+        assert_eq!(
+            client.try_propose_new_admin(&other, &other),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        // Rejected on the admin check, before the (unregistered) hash is used.
+        assert_eq!(
+            client.try_upgrade(&other, &BytesN::from_array(&env, &[0u8; 32])),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+    }
+
+    #[test]
+    fn test_two_step_admin_transfer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
+        let client = GovernanceClient::new(&env, &gov_id);
+        let new_admin = Address::generate(&env);
+        let other = Address::generate(&env);
+
+        // Nothing pending yet.
+        assert_eq!(
+            client.try_accept_admin(&new_admin),
+            Err(Ok(GovernanceError::NoPendingAdmin))
+        );
+
+        client.propose_new_admin(&admin, &new_admin);
+
+        // Only the proposed address may accept; a wrong address is rejected
+        // and the pending proposal survives for the rightful new admin.
+        assert_eq!(
+            client.try_accept_admin(&other),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        client.accept_admin(&new_admin);
+
+        // Pending entry is cleared.
+        assert_eq!(
+            client.try_accept_admin(&new_admin),
+            Err(Ok(GovernanceError::NoPendingAdmin))
+        );
+
+        // The old admin has lost admin rights...
+        assert_eq!(
+            client.try_pause(&admin),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        assert_eq!(
+            client.try_propose_new_admin(&admin, &other),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        assert_eq!(
+            client.try_set_quorum(&admin, &100),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+
+        // ...and the new admin has them.
+        client.pause(&new_admin);
+        assert!(client.is_paused());
+        client.unpause(&new_admin);
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_upgrade_by_admin_succeeds_and_emits_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
+        let client = GovernanceClient::new(&env, &gov_id);
+
+        // Soroban SDK 22.0.11 doctest contract, used as a valid upgrade
+        // target (same fixture as identity-oracle's upgrade test).
+        let wasm = include_bytes!("../../identity-oracle/test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+        client.upgrade(&admin, &hash);
+
+        let (id, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(id, gov_id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(emitted, hash);
     }
 }
