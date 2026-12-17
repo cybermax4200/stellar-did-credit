@@ -340,9 +340,13 @@ fn anchor_vc_core(
         .get(&key)
         .unwrap_or(Vec::new(env));
 
+    // Credential types are keyed by (subject, hash), so allowing another
+    // issuer to reuse a hash would overwrite the original issuer's type.
+    // Reserve the hash even after revocation to keep historical records
+    // unambiguous. Check before writing types, counts, or events.
     for record in anchors.iter() {
-        if record.vc_hash == vc_hash && record.issuer == issuer {
-            return Ok(());
+        if record.vc_hash == vc_hash {
+            return Err(IdentityOracleError::DuplicateVC);
         }
     }
 
@@ -1195,6 +1199,7 @@ impl IdentityOracle {
     }
 
     /// Anchor a verifiable credential (VC) for a subject issued by a trusted issuer.
+    /// A VC hash may only be anchored once per subject, even after revocation.
     pub fn anchor_vc(
         env: Env,
         issuer: Address,
@@ -2548,7 +2553,7 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_vc_hash_same_issuer_is_noop() {
+    fn test_duplicate_vc_hash_same_issuer_returns_error() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(IdentityOracle, ());
@@ -2566,12 +2571,59 @@ mod tests {
         // First anchor should succeed
         assert!(client.try_anchor_vc(&issuer, &subject, &vc_hash).is_ok());
 
-        // Second anchor with same issuer + same hash should be a no-op (not error)
-        assert!(client.try_anchor_vc(&issuer, &subject, &vc_hash).is_ok());
+        // A repeat is explicitly rejected, with the original record unchanged.
+        assert_eq!(
+            client.try_anchor_vc(&issuer, &subject, &vc_hash),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
 
         // Count should be 1, not 2
         assert_eq!(client.get_total_vc_count(&subject), 1);
         assert_eq!(client.get_active_vc_count(&subject), 1);
+    }
+
+    #[test]
+    fn test_cross_issuer_duplicate_cannot_overwrite_credential_type() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer_a = Address::generate(&env);
+        let issuer_b = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let other_subject = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[42; 32]);
+        let kyc = Symbol::new(&env, "kyc");
+        let income = Symbol::new(&env, "income");
+        client.initialize(&admin);
+        client.register_issuer(&issuer_a);
+        client.register_issuer(&issuer_b);
+
+        client.anchor_vc_typed(&issuer_a, &subject, &hash, &kyc);
+        assert_eq!(
+            client.try_anchor_vc_typed(&issuer_b, &subject, &hash, &income),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
+        assert_eq!(client.get_vc_credential_type(&subject, &hash), kyc);
+        assert!(client.has_credential_type(&subject, &kyc));
+        assert!(!client.has_credential_type(&subject, &income));
+        assert_eq!(client.get_total_vc_count(&subject), 1);
+        assert_eq!(client.get_active_vc_count(&subject), 1);
+
+        // A revoked record retains the reservation, preventing historical
+        // type metadata from being reassigned by a different issuer.
+        client.mark_vc_revoked(&issuer_a, &subject, &hash);
+        assert_eq!(
+            client.try_anchor_vc_typed(&issuer_b, &subject, &hash, &income),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
+        assert_eq!(client.get_vc_credential_type(&subject, &hash), kyc);
+        assert_eq!(client.get_total_vc_count(&subject), 1);
+
+        // Uniqueness is scoped to a subject, not the entire contract.
+        client.anchor_vc_typed(&issuer_b, &other_subject, &hash, &income);
+        assert_eq!(client.get_vc_credential_type(&other_subject, &hash), income);
     }
 
     #[test]
@@ -3526,8 +3578,11 @@ mod tests {
         let stats_after_first = client.get_protocol_stats();
         assert_eq!(stats_after_first.total_vcs_anchored, 1);
 
-        // Duplicate (issuer, hash) pair should be a no-op
-        client.anchor_vc(&issuer, &subject, &vc_hash);
+        // A rejected duplicate must not change protocol counters.
+        assert_eq!(
+            client.try_anchor_vc(&issuer, &subject, &vc_hash),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
         let stats_after_dedup = client.get_protocol_stats();
         assert_eq!(stats_after_dedup.total_vcs_anchored, 1);
     }
