@@ -177,12 +177,13 @@ fn list_issuer_revocations(
     let end = cursor.saturating_add(limit.min(MAX_PAGE_SIZE)).min(count);
 
     for index in cursor.min(count)..end {
-        let hash: BytesN<32> = env
+        if let Some(hash) = env
             .storage()
             .persistent()
             .get(&RevocationKey::IssuerRevokedIndex(issuer.clone(), index))
-            .expect("revocation index entry missing");
-        result.push_back(hash);
+        {
+            result.push_back(hash);
+        }
     }
     result
 }
@@ -527,6 +528,9 @@ impl RevocationRegistry {
             .unwrap_or(0)
     }
 
+    /// List a range of index positions. Missing entries are skipped, so callers
+    /// must advance the cursor by the requested range, not the number returned.
+    /// Archived persistent entries must be restored before they can be read.
     pub fn list_revoked(env: Env, issuer: Address, cursor: u32, limit: u32) -> Vec<BytesN<32>> {
         list_issuer_revocations(&env, &issuer, cursor, limit)
     }
@@ -540,6 +544,37 @@ impl RevocationRegistry {
         let bounded_limit = limit.min(MAX_PAGE_SIZE);
         let cursor = page.saturating_mul(bounded_limit);
         list_issuer_revocations(&env, &issuer, cursor, bounded_limit)
+    }
+
+    /// Permissionlessly extend TTL for up to 100 live index entries. `start_index`
+    /// and `count` describe index positions, including gaps. Returns the number
+    /// of existing entries visited. This cannot restore an archived entry: its
+    /// ledger footprint must first be restored by a separate transaction.
+    pub fn extend_revocation_ttl(env: Env, issuer: Address, start_index: u32, count: u32) -> u32 {
+        let count_key = RevocationKey::IssuerRevokedCount(issuer.clone());
+        let total: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let end = start_index
+            .saturating_add(count.min(MAX_PAGE_SIZE))
+            .min(total);
+        let mut visited = 0;
+        for index in start_index.min(total)..end {
+            let key = RevocationKey::IssuerRevokedIndex(issuer.clone(), index);
+            if env.storage().persistent().has(&key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+                visited += 1;
+            }
+        }
+        if visited > 0 {
+            env.storage()
+                .persistent()
+                .extend_ttl(&count_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.storage()
+                .instance()
+                .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        }
+        visited
     }
 
     pub fn batch_revoke(
@@ -676,7 +711,9 @@ impl RevocationRegistry {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use soroban_sdk::testutils::storage::Persistent as _;
     use soroban_sdk::testutils::Events;
+    use soroban_sdk::testutils::Ledger as _;
     use soroban_sdk::TryIntoVal;
     use soroban_sdk::{testutils::Address as _, Env};
 
@@ -1385,6 +1422,102 @@ mod tests {
         env.mock_auths(&[]);
         let res = client.try_maintain_storage();
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn missing_index_entries_do_not_block_later_positions() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let first = BytesN::from_array(&env, &[1; 32]);
+        let second = BytesN::from_array(&env, &[2; 32]);
+        client.revoke(&issuer, &subject, &first);
+        client.revoke(&issuer, &subject, &second);
+        env.as_contract(&id, || {
+            env.storage()
+                .persistent()
+                .remove(&RevocationKey::IssuerRevokedIndex(issuer.clone(), 0));
+        });
+
+        assert!(client.list_revoked(&issuer, &0, &1).is_empty());
+        assert_eq!(
+            client.list_revoked(&issuer, &0, &2).get(0),
+            Some(second.clone())
+        );
+        assert!(client.list_revoked_for_issuer(&issuer, &0, &1).is_empty());
+        assert_eq!(
+            client.list_revoked_for_issuer(&issuer, &1, &1).get(0),
+            Some(second)
+        );
+        assert_eq!(client.extend_revocation_ttl(&issuer, &0, &2), 1);
+    }
+
+    #[test]
+    fn maintenance_extends_only_the_requested_live_range() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        for i in 0..3u8 {
+            client.revoke(&issuer, &subject, &BytesN::from_array(&env, &[i; 32]));
+        }
+        env.as_contract(&id, || {
+            env.storage().instance().extend_ttl(6_000_000, 6_000_000)
+        });
+        env.ledger().set_sequence_number(400_000);
+        assert_eq!(client.extend_revocation_ttl(&issuer, &1, &1), 1);
+        env.as_contract(&id, || {
+            let ttl = |index| {
+                env.storage()
+                    .persistent()
+                    .get_ttl(&RevocationKey::IssuerRevokedIndex(issuer.clone(), index))
+            };
+            assert_eq!(ttl(1), PERS_TTL_EXTEND);
+            assert!(ttl(0) < PERS_TTL_THRESHOLD);
+            assert!(ttl(2) < PERS_TTL_THRESHOLD);
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&RevocationKey::IssuerRevokedCount(issuer.clone())),
+                PERS_TTL_EXTEND
+            );
+        });
+        assert_eq!(
+            client.extend_revocation_ttl(&issuer, &u32::MAX, &u32::MAX),
+            0
+        );
+        assert_eq!(client.extend_revocation_ttl(&issuer, &0, &0), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Storage, InternalError)")]
+    fn archived_index_requires_external_restoration() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(RevocationRegistry, ());
+        let client = RevocationRegistryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.revoke(&issuer, &subject, &BytesN::from_array(&env, &[1; 32]));
+        client.revoke(&issuer, &subject, &BytesN::from_array(&env, &[2; 32]));
+        env.as_contract(&id, || {
+            env.storage().instance().extend_ttl(6_000_000, 6_000_000)
+        });
+        env.ledger().set_sequence_number(400_000);
+        assert_eq!(client.extend_revocation_ttl(&issuer, &1, &1), 1);
+        env.ledger().set_sequence_number(PERS_TTL_EXTEND + 1);
+        // The first index is archived while the count and second index are live.
+        // Soroban rejects the read before `Option::None` can be returned.
+        client.list_revoked(&issuer, &0, &2);
     }
 
     #[test]
