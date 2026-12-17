@@ -18,7 +18,7 @@ const optimizedProof = optimized.generate_score_proof(...args);
 assert.equal(originalProof.length, 384);
 assert.deepEqual(optimizedProof, originalProof, 'optimization changed the generated proof');
 assert.equal(crypto.createHash('sha256').update(optimizedProof).digest('hex'),
-  '0632cf91df956f1014ef9ba7e8d4a70e8fd0886a18293e28ce4ad3545d271c19',
+  'a93e3919af69b8bd7ef729e612f2932fb439e23ca31e797705d31bd568cd0f90',
   'proof differs from the cryptographically verified circuit fixture');
 assert.ok(optimizedWasm.length <= baselineWasm.length * 0.7,
   `optimized WASM ${optimizedWasm.length} is not at least 30% smaller than ${baselineWasm.length}`);

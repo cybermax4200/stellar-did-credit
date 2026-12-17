@@ -142,7 +142,7 @@ const MAX_VCS_PER_SUBJECT: u32 = 100;
 /// every read path linearly scans that vector. This hard cap bounds the
 /// entry size; once reached, anchoring a new credential fails with
 /// `TotalVCLimitReached` even if some existing entries are revoked.
-/// Re-anchoring an already-anchored (hash, issuer) pair stays a no-op.
+/// Re-anchoring an already-anchored hash is rejected with `DuplicateVC`.
 const MAX_TOTAL_VC_ANCHORS: u32 = 200;
 
 /// Aggregate protocol-level counters stored in instance storage.
@@ -3723,9 +3723,12 @@ mod tests {
         );
         assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
 
-        // Re-anchoring an existing (hash, issuer) pair stays an idempotent
-        // no-op at the cap, and existing queries keep working.
-        client.anchor_vc(&issuer, &subject, &hash(5, 1));
+        // Re-anchoring an existing hash is rejected as a duplicate (even at
+        // the cap), and existing queries keep working.
+        assert_eq!(
+            client.try_anchor_vc(&issuer, &subject, &hash(5, 1)),
+            Err(Ok(IdentityOracleError::DuplicateVC))
+        );
         assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
         assert!(client.verify_vc(&subject, &hash(5, 1)));
         assert!(!client.verify_vc(&subject, &hash(4, 0)));
