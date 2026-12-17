@@ -122,13 +122,24 @@ pub enum IdentityOracleError {
     IssuerDelegateAlreadyExists = 14,
     /// The issuer delegate is not currently authorized.
     IssuerDelegateNotFound = 15,
-    /// The credential subject has deactivated their identity.
-    SubjectDeactivated = 16,
+    /// The subject's anchor list has reached the maximum total number of
+    /// entries (active plus revoked) allowed.
+    TotalVCLimitReached = 16,
 }
 
 /// Maximum number of active (non-revoked) VCs a subject can have anchored.
 /// Prevents unbounded Vec growth and gas exhaustion on read paths.
 const MAX_VCS_PER_SUBJECT: u32 = 100;
+
+/// Maximum total number of VC anchor entries (active plus revoked) stored
+/// per subject. `MAX_VCS_PER_SUBJECT` alone does not bound the stored
+/// vector: repeatedly anchoring and revoking credentials keeps the active
+/// count under its cap while `VCAnchors(subject)` grows without limit, and
+/// every read path linearly scans that vector. This hard cap bounds the
+/// entry size; once reached, anchoring a new credential fails with
+/// `TotalVCLimitReached` even if some existing entries are revoked.
+/// Re-anchoring an already-anchored (hash, issuer) pair stays a no-op.
+const MAX_TOTAL_VC_ANCHORS: u32 = 200;
 
 /// Aggregate protocol-level counters stored in instance storage.
 ///
@@ -156,13 +167,20 @@ pub enum DataKey {
     PendingAdmin,
     /// Version of the storage layout.
     StorageVersion,
-    /// Append-only index of every address ever registered as a trusted
-    /// issuer. Entries are never removed on deregistration (that would
-    /// require an O(n) rewrite on every `deregister_issuer` call) â€” a
-    /// deregistered issuer's entry is left in place and its `TrustedIssuer`
-    /// flag is flipped to `false` instead. Use `list_issuers` (which filters
-    /// this index against `TrustedIssuer`) to get the currently-active set.
+    /// Legacy single-entry index of trusted issuers (`Vec<Address>`).
+    /// Superseded by the indexed `IssuerIndex` / `IssuerCount` entries;
+    /// retained only so `migrate()` can read pre-v3 state. Never written
+    /// by current code and removed by migration.
     IssuersIndex,
+    /// Trusted issuer at the given position in registration order.
+    /// Entries `0..IssuerCount` hold exactly the currently-trusted set:
+    /// `register_issuer` appends, `deregister_issuer` shifts later entries
+    /// down so ordering is preserved.
+    IssuerIndex(u32),
+    /// Number of `IssuerIndex` entries, i.e. the currently-trusted issuer
+    /// count. Absent only on pre-v3 deployments that have not run
+    /// `migrate()` yet.
+    IssuerCount,
     /// Whether the given address is a *currently* trusted credential issuer.
     /// Present and `true` while registered; present and `false` once
     /// deregistered (a tombstone, not removed) so re-registration can be
@@ -217,6 +235,12 @@ pub const MAX_DEACTIVATION_REASON_LENGTH: u32 = 256;
 
 /// Maximum number of trusted issuers returned by a single paginated query.
 pub const MAX_ISSUER_PAGE_LIMIT: u32 = 50;
+
+/// Maximum number of credential hashes accepted by a single `batch_verify_vc`
+/// call. Each hash costs a linear scan of the subject's anchors plus a
+/// cross-contract revocation check, so an unbounded batch can exhaust the
+/// Soroban CPU / read-entry budget for the whole invocation.
+pub const MAX_VERIFY_BATCH_SIZE: u32 = 50;
 
 fn generic_credential_type(_env: &Env) -> CredentialType {
     symbol_short!("generic")
@@ -320,6 +344,10 @@ fn anchor_vc_core(
         if record.vc_hash == vc_hash && record.issuer == issuer {
             return Ok(());
         }
+    }
+
+    if anchors.len() >= MAX_TOTAL_VC_ANCHORS {
+        return Err(IdentityOracleError::TotalVCLimitReached);
     }
 
     let active_count: u32 = anchors
@@ -434,7 +462,73 @@ fn mark_vc_revoked_core(
 #[contract]
 pub struct IdentityOracle;
 
+/// Number of indexed issuer entries, or `None` on a pre-v3 deployment that
+/// has not run `migrate()` (or a write path that lazily migrates) yet.
+fn issuer_index_count(env: &Env) -> Option<u32> {
+    env.storage().persistent().get(&DataKey::IssuerCount)
+}
+
+/// Convert the legacy single-entry `IssuersIndex` vector into indexed
+/// `IssuerIndex` entries plus `IssuerCount`. No-op once migrated.
+///
+/// Only currently-trusted issuers are carried over, in their existing
+/// order, so `IssuerCount` is exactly the active issuer count and
+/// `get_issuer_count` stays O(1). The legacy entry is removed.
+fn migrate_issuers_index(env: &Env) {
+    if issuer_index_count(env).is_some() {
+        return;
+    }
+    let legacy: Vec<Address> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::IssuersIndex)
+        .unwrap_or(Vec::new(env));
+
+    let mut count: u32 = 0;
+    for issuer in legacy.iter() {
+        let is_trusted: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrustedIssuer(issuer.clone()))
+            .unwrap_or(false);
+        if is_trusted {
+            let key = DataKey::IssuerIndex(count);
+            env.storage().persistent().set(&key, &issuer);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            count += 1;
+        }
+    }
+    env.storage()
+        .persistent()
+        .set(&DataKey::IssuerCount, &count);
+    env.storage().persistent().extend_ttl(
+        &DataKey::IssuerCount,
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
+    env.storage().persistent().remove(&DataKey::IssuersIndex);
+}
+
+/// Currently-trusted issuers in registration order, read from the indexed
+/// entries. Falls back to filtering the legacy vector on pre-v3 deployments
+/// that have not migrated yet, so read paths stay correct in the window
+/// between a WASM upgrade and the admin calling `migrate()`.
 fn get_active_issuers(env: &Env) -> Vec<Address> {
+    if let Some(count) = issuer_index_count(env) {
+        let mut active = Vec::new(env);
+        for i in 0..count {
+            let issuer: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::IssuerIndex(i))
+                .expect("issuer index entry missing");
+            active.push_back(issuer);
+        }
+        return active;
+    }
+
     let ever_registered: Vec<Address> = env
         .storage()
         .persistent()
@@ -663,7 +757,13 @@ impl IdentityOracle {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &2u32);
+            .set(&DataKey::StorageVersion, &3u32);
+        env.storage().persistent().set(&DataKey::IssuerCount, &0u32);
+        env.storage().persistent().extend_ttl(
+            &DataKey::IssuerCount,
+            PERS_TTL_THRESHOLD,
+            PERS_TTL_EXTEND,
+        );
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -712,6 +812,11 @@ impl IdentityOracle {
 
     /// Upgrade the storage layout to the latest version.
     ///
+    /// v3 converts the legacy single-entry `IssuersIndex` vector into
+    /// indexed `IssuerIndex` entries plus `IssuerCount`. Write paths also
+    /// migrate lazily, so calling this is only required to make the O(1) /
+    /// O(limit) read paths take effect before the next issuer write.
+    ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn migrate(env: Env) -> Result<(), IdentityOracleError> {
         ensure_not_paused(&env)?;
@@ -721,12 +826,13 @@ impl IdentityOracle {
             .instance()
             .get(&DataKey::StorageVersion)
             .unwrap_or(1);
-        if version >= 2 {
+        if version >= 3 {
             return Ok(());
         }
+        migrate_issuers_index(&env);
         env.storage()
             .instance()
-            .set(&DataKey::StorageVersion, &2u32);
+            .set(&DataKey::StorageVersion, &3u32);
         Ok(())
     }
 
@@ -798,17 +904,21 @@ impl IdentityOracle {
             .unwrap_or(false);
 
         if !is_already_trusted {
-            let mut issuers: Vec<Address> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::IssuersIndex)
-                .unwrap_or(Vec::new(&env));
-            issuers.push_back(issuer.clone());
-            let index_key = DataKey::IssuersIndex;
-            env.storage().persistent().set(&index_key, &issuers);
+            migrate_issuers_index(&env);
+            let count = issuer_index_count(&env).unwrap_or(0);
+            let index_key = DataKey::IssuerIndex(count);
+            env.storage().persistent().set(&index_key, &issuer);
             env.storage()
                 .persistent()
                 .extend_ttl(&index_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.storage()
+                .persistent()
+                .set(&DataKey::IssuerCount, &(count + 1));
+            env.storage().persistent().extend_ttl(
+                &DataKey::IssuerCount,
+                PERS_TTL_THRESHOLD,
+                PERS_TTL_EXTEND,
+            );
         }
 
         env.storage().persistent().set(&issuer_key, &true);
@@ -823,8 +933,9 @@ impl IdentityOracle {
     ///
     /// Does NOT retroactively revoke existing VCs anchored by this issuer.
     ///
-    /// The issuer is tombstoned and removed from `IssuersIndex` by rebuilding
-    /// the index from the remaining trusted issuer flags.
+    /// The issuer is tombstoned and removed from the indexed issuer entries;
+    /// later entries shift down one position so registration order (and
+    /// therefore pagination) is preserved.
     ///
     /// Auth: admin only â€” verified via `require_admin`.
     pub fn deregister_issuer(env: Env, issuer: Address) -> Result<(), IdentityOracleError> {
@@ -834,44 +945,52 @@ impl IdentityOracle {
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 
-        // Mark the issuer as not trusted (tombstone). We will rebuild the
-        // compact `IssuersIndex` in-memory and write it once so that the
-        // rewrite is atomic from the perspective of contract storage: either
-        // the function completes and both the tombstone + new index are
-        // written, or the call aborts and nothing is changed.
+        migrate_issuers_index(&env);
+
+        // Mark the issuer as not trusted (tombstone) so re-registration can
+        // be told apart from first-time registration.
         env.storage()
             .persistent()
             .set(&DataKey::TrustedIssuer(issuer.clone()), &false);
 
-        // Read the append-only index and construct a compacted vector of
-        // currently-trusted issuers. Do all work in-memory and perform a
-        // single `set` at the end so partial progress is never persisted.
-        let ever_registered: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::IssuersIndex)
-            .unwrap_or(Vec::new(&env));
-
-        let mut compacted = Vec::new(&env);
-        for addr in ever_registered.iter() {
-            let is_trusted: bool = env
+        // Remove the issuer's indexed entry, shifting later entries down.
+        // If the call fails partway (e.g. out of gas) the whole transaction
+        // aborts, so the tombstone and index never diverge.
+        let count = issuer_index_count(&env).unwrap_or(0);
+        let mut position: Option<u32> = None;
+        for i in 0..count {
+            let entry: Address = env
                 .storage()
                 .persistent()
-                .get(&DataKey::TrustedIssuer(addr.clone()))
-                .unwrap_or(false);
-            if is_trusted {
-                compacted.push_back(addr);
+                .get(&DataKey::IssuerIndex(i))
+                .expect("issuer index entry missing");
+            if entry == issuer {
+                position = Some(i);
+                break;
             }
         }
-
-        // Write the compacted index once. If this call fails (e.g. out of
-        // gas), the entire transaction will abort and the previous
-        // `TrustedIssuer` tombstone write will be rolled back too.
-        env.storage()
-            .persistent()
-            .set(&DataKey::IssuersIndex, &compacted);
+        if let Some(position) = position {
+            for i in position..count - 1 {
+                let next: Address = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::IssuerIndex(i + 1))
+                    .expect("issuer index entry missing");
+                let key = DataKey::IssuerIndex(i);
+                env.storage().persistent().set(&key, &next);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::IssuerIndex(count - 1));
+            env.storage()
+                .persistent()
+                .set(&DataKey::IssuerCount, &(count - 1));
+        }
         env.storage().persistent().extend_ttl(
-            &DataKey::IssuersIndex,
+            &DataKey::IssuerCount,
             PERS_TTL_THRESHOLD,
             PERS_TTL_EXTEND,
         );
@@ -1413,9 +1532,11 @@ impl IdentityOracle {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        let tier_key = DataKey::IssuerTier(issuer.clone());
+        env.storage().persistent().set(&tier_key, &weight_bps);
         env.storage()
             .persistent()
-            .set(&DataKey::IssuerTier(issuer.clone()), &weight_bps);
+            .extend_ttl(&tier_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
         env.events()
             .publish((symbol_short!("IssTier"),), (issuer, weight_bps));
         Ok(())
@@ -1478,14 +1599,16 @@ impl IdentityOracle {
     /// Returns a vector of booleans of equal length to `vc_hashes`, where each
     /// element is `true` if the corresponding VC is anchored and active (not revoked),
     /// and `false` otherwise (unanchored or revoked). An empty input vector returns
-    /// an empty vector. This function is read-only and does not require authentication.
-    pub fn batch_verify_vc(env: Env, subject: Address, vc_hashes: Vec<BytesN<32>>) -> Vec<bool> {
-        if Self::is_deactivated(env.clone(), subject.clone()) {
-            let mut results = Vec::new(&env);
-            for _ in vc_hashes.iter() {
-                results.push_back(false);
-            }
-            return results;
+    /// an empty vector. Batches larger than `MAX_VERIFY_BATCH_SIZE` are
+    /// rejected with `BatchTooLarge`. This function is read-only and does not
+    /// require authentication.
+    pub fn batch_verify_vc(
+        env: Env,
+        subject: Address,
+        vc_hashes: Vec<BytesN<32>>,
+    ) -> Result<Vec<bool>, IdentityOracleError> {
+        if vc_hashes.len() > MAX_VERIFY_BATCH_SIZE {
+            return Err(IdentityOracleError::BatchTooLarge);
         }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
@@ -1505,7 +1628,7 @@ impl IdentityOracle {
             }
             results.push_back(is_valid);
         }
-        results
+        Ok(results)
     }
 
     /// Propose a new contract admin (step 1 of two-step admin transfer).
@@ -1612,8 +1735,15 @@ impl IdentityOracle {
     }
 
     /// Returns the total count of currently registered (active) trusted issuers.
+    ///
+    /// O(1) once migrated: the indexed entries hold exactly the trusted set,
+    /// so this is a single `IssuerCount` read. Pre-v3 deployments that have
+    /// not migrated yet fall back to counting the legacy index.
     pub fn get_issuer_count(env: Env) -> u32 {
-        get_active_issuers(&env).len()
+        match issuer_index_count(&env) {
+            Some(count) => count,
+            None => get_active_issuers(&env).len(),
+        }
     }
 
     /// Returns a paginated sub-slice of currently registered (active) trusted issuers.
@@ -1621,15 +1751,35 @@ impl IdentityOracle {
     /// `start_index` is the zero-based offset into the active issuer list.
     /// `limit` is bounded to at most `MAX_ISSUER_PAGE_LIMIT` (50).
     /// If `start_index` is at or beyond the total number of issuers, an empty vector is returned.
+    ///
+    /// O(limit) once migrated: only the requested `IssuerIndex` entries are
+    /// read, never the full issuer set.
     pub fn get_issuers_paginated(env: Env, start_index: u32, limit: u32) -> Vec<Address> {
-        let active = get_active_issuers(&env);
-        let total = active.len();
         let bounded_limit = limit.min(MAX_ISSUER_PAGE_LIMIT);
         let mut result = Vec::new(&env);
-        if start_index < total {
-            let end_index = start_index.saturating_add(bounded_limit).min(total);
-            for i in start_index..end_index {
-                result.push_back(active.get(i).unwrap());
+        match issuer_index_count(&env) {
+            Some(total) => {
+                if start_index < total {
+                    let end_index = start_index.saturating_add(bounded_limit).min(total);
+                    for i in start_index..end_index {
+                        let issuer: Address = env
+                            .storage()
+                            .persistent()
+                            .get(&DataKey::IssuerIndex(i))
+                            .expect("issuer index entry missing");
+                        result.push_back(issuer);
+                    }
+                }
+            }
+            None => {
+                let active = get_active_issuers(&env);
+                let total = active.len();
+                if start_index < total {
+                    let end_index = start_index.saturating_add(bounded_limit).min(total);
+                    for i in start_index..end_index {
+                        result.push_back(active.get(i).unwrap());
+                    }
+                }
             }
         }
         result
@@ -1920,24 +2070,27 @@ mod tests {
 
         client.deregister_issuer(&issuer);
 
-        let (is_trusted, index_ttl, index): (bool, u32, Vec<Address>) =
+        let (is_trusted, count_ttl, count, entry_present): (bool, u32, u32, bool) =
             env.as_contract(&contract_id, || {
-                let index_key = DataKey::IssuersIndex;
                 (
                     env.storage()
                         .persistent()
                         .get(&DataKey::TrustedIssuer(issuer.clone()))
                         .unwrap_or(true),
-                    env.storage().persistent().get_ttl(&index_key),
+                    env.storage().persistent().get_ttl(&DataKey::IssuerCount),
                     env.storage()
                         .persistent()
-                        .get(&index_key)
-                        .unwrap_or(Vec::new(&env)),
+                        .get(&DataKey::IssuerCount)
+                        .unwrap_or(u32::MAX),
+                    env.storage()
+                        .persistent()
+                        .has(&DataKey::IssuerIndex(0)),
                 )
             });
         assert!(!is_trusted);
-        assert!(index.is_empty());
-        assert!(index_ttl > PERS_TTL_THRESHOLD);
+        assert_eq!(count, 0);
+        assert!(!entry_present);
+        assert!(count_ttl > PERS_TTL_THRESHOLD);
     }
 
     #[test]
@@ -3452,6 +3605,63 @@ mod tests {
     }
 
     #[test]
+    fn test_total_vc_anchor_cap_bounds_revoked_growth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+
+        let subject = Address::generate(&env);
+
+        let hash = |batch: u8, i: u8| {
+            let mut hash_arr = [0u8; 32];
+            hash_arr[0] = i;
+            hash_arr[1] = batch;
+            BytesN::from_array(&env, &hash_arr)
+        };
+
+        // Fill the active cap, revoke everything, refill: 200 total entries,
+        // 100 of them revoked. The active cap alone would allow this cycle
+        // to repeat forever.
+        for i in 0..100u8 {
+            client.anchor_vc(&issuer, &subject, &hash(4, i));
+        }
+        for i in 0..100u8 {
+            client.mark_vc_revoked(&issuer, &subject, &hash(4, i));
+        }
+        for i in 0..100u8 {
+            client.anchor_vc(&issuer, &subject, &hash(5, i));
+        }
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+        assert_eq!(client.get_active_vc_count(&subject), 100);
+
+        // Freeing an active slot does not free a total slot: the next new
+        // credential is rejected by the total cap, not the active cap.
+        client.mark_vc_revoked(&issuer, &subject, &hash(5, 0));
+        assert_eq!(client.get_active_vc_count(&subject), 99);
+        let result = client.try_anchor_vc(&issuer, &subject, &hash(6, 0));
+        assert_eq!(
+            result,
+            Err(Ok(IdentityOracleError::TotalVCLimitReached))
+        );
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+
+        // Re-anchoring an existing (hash, issuer) pair stays an idempotent
+        // no-op at the cap, and existing queries keep working.
+        client.anchor_vc(&issuer, &subject, &hash(5, 1));
+        assert_eq!(client.get_total_vc_count(&subject), MAX_TOTAL_VC_ANCHORS);
+        assert!(client.verify_vc(&subject, &hash(5, 1)));
+        assert!(!client.verify_vc(&subject, &hash(4, 0)));
+        assert_eq!(client.list_revoked_for_subject(&subject).len(), 101);
+    }
+
+    #[test]
     fn test_anchor_did_accepts_exactly_65_byte_cid() {
         let env = Env::default();
         env.mock_all_auths();
@@ -3911,5 +4121,124 @@ mod tests {
         let empty_hashes: Vec<BytesN<32>> = Vec::new(&env);
         let results = client.batch_verify_vc(&subject, &empty_hashes);
         assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn test_batch_verify_vc_rejects_oversized_batch() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        client.register_issuer(&issuer);
+        let subject = Address::generate(&env);
+
+        let vc_hash = BytesN::from_array(&env, &[42u8; 32]);
+        client.anchor_vc(&issuer, &subject, &vc_hash);
+
+        // Exactly at the cap succeeds.
+        let mut at_cap = Vec::new(&env);
+        for _ in 0..MAX_VERIFY_BATCH_SIZE {
+            at_cap.push_back(vc_hash.clone());
+        }
+        let results = client.batch_verify_vc(&subject, &at_cap);
+        assert_eq!(results.len(), MAX_VERIFY_BATCH_SIZE);
+        assert!(results.iter().all(|valid| valid));
+
+        // One over the cap is rejected with the typed error, before any
+        // anchor scanning happens.
+        let mut over_cap = at_cap.clone();
+        over_cap.push_back(vc_hash.clone());
+        let result = client.try_batch_verify_vc(&subject, &over_cap);
+        assert_eq!(result, Err(Ok(IdentityOracleError::BatchTooLarge)));
+    }
+
+    #[test]
+    fn test_migrate_converts_legacy_issuers_index() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityOracle, ());
+        let client = IdentityOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let issuer1 = Address::generate(&env);
+        let issuer2 = Address::generate(&env);
+        let issuer3 = Address::generate(&env);
+
+        // Seed pre-v3 state directly: legacy vector holding a tombstoned
+        // issuer between two trusted ones, no indexed entries, version 2.
+        env.as_contract(&contract_id, || {
+            let mut legacy = Vec::new(&env);
+            legacy.push_back(issuer1.clone());
+            legacy.push_back(issuer2.clone());
+            legacy.push_back(issuer3.clone());
+            env.storage()
+                .persistent()
+                .set(&DataKey::IssuersIndex, &legacy);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TrustedIssuer(issuer1.clone()), &true);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TrustedIssuer(issuer2.clone()), &false);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TrustedIssuer(issuer3.clone()), &true);
+            env.storage().persistent().remove(&DataKey::IssuerCount);
+            env.storage()
+                .instance()
+                .set(&DataKey::StorageVersion, &2u32);
+        });
+
+        // Read paths stay correct before migration via the legacy fallback.
+        assert_eq!(client.get_issuer_count(), 2);
+        let page = client.get_issuers_paginated(&0, &10);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get(0).unwrap(), issuer1);
+        assert_eq!(page.get(1).unwrap(), issuer3);
+
+        client.migrate();
+
+        // Tombstoned issuer dropped, order preserved, legacy entry removed.
+        assert_eq!(client.get_issuer_count(), 2);
+        let page = client.get_issuers_paginated(&0, &10);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get(0).unwrap(), issuer1);
+        assert_eq!(page.get(1).unwrap(), issuer3);
+        env.as_contract(&contract_id, || {
+            assert!(!env.storage().persistent().has(&DataKey::IssuersIndex));
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, u32>(&DataKey::IssuerCount),
+                Some(2)
+            );
+            assert_eq!(
+                env.storage()
+                    .instance()
+                    .get::<_, u32>(&DataKey::StorageVersion),
+                Some(3)
+            );
+        });
+
+        // Migration is idempotent, and indexed writes keep working after it:
+        // deregistering shifts later entries down, re-registering appends.
+        client.migrate();
+        client.deregister_issuer(&issuer1);
+        assert_eq!(client.get_issuer_count(), 1);
+        assert_eq!(
+            client.get_issuers_paginated(&0, &10).get(0).unwrap(),
+            issuer3
+        );
+        client.register_issuer(&issuer1);
+        assert_eq!(client.get_issuer_count(), 2);
+        let page = client.get_issuers_paginated(&0, &10);
+        assert_eq!(page.get(0).unwrap(), issuer3);
+        assert_eq!(page.get(1).unwrap(), issuer1);
     }
 }
