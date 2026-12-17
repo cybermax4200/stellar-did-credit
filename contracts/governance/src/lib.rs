@@ -3230,7 +3230,7 @@ mod tests {
                 found = Some(data);
             }
         }
-        found.unwrap_or_else(|| panic!("{name} event should be emitted"))
+        found.expect("governance event should be emitted")
     }
 
     /// Governance with three registered voters (weight 100 each) who have

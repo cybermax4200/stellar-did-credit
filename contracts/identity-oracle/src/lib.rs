@@ -125,6 +125,10 @@ pub enum IdentityOracleError {
     /// The subject's anchor list has reached the maximum total number of
     /// entries (active plus revoked) allowed.
     TotalVCLimitReached = 16,
+    /// The subject's DID has been deactivated.
+    SubjectDeactivated = 17,
+    /// The batch exceeds the maximum number of entries per call.
+    BatchTooLarge = 18,
 }
 
 /// Maximum number of active (non-revoked) VCs a subject can have anchored.
@@ -1614,6 +1618,18 @@ impl IdentityOracle {
     ) -> Result<Vec<bool>, IdentityOracleError> {
         if vc_hashes.len() > MAX_VERIFY_BATCH_SIZE {
             return Err(IdentityOracleError::BatchTooLarge);
+        }
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::Deactivated(subject.clone()))
+            .unwrap_or(false)
+        {
+            let mut results = Vec::new(&env);
+            for _ in vc_hashes.iter() {
+                results.push_back(false);
+            }
+            return Ok(results);
         }
         let key = DataKey::VCAnchors(subject);
         let anchors: Vec<IdentityVCRecord> = env
