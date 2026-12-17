@@ -685,6 +685,30 @@ fn bump_dispute_stats_ttl(env: &Env) {
         .extend_ttl(INSTANCE_BUMP_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
 }
 
+/// Extend the instance entry TTL when it falls below
+/// `INSTANCE_BUMP_THRESHOLD`, restoring it to `INSTANCE_BUMP_AMOUNT` ledgers
+/// from the current ledger. The instance entry holds `Admin`, `Config`,
+/// `IdentityOracleId`, `GovernanceId` and the other singletons, so letting it
+/// archive would brick the oracle even while persistent entries survive.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+/// Require authorization from the stored admin (matching `maintain_storage`
+/// in `identity-oracle` and `revocation-registry`). Returns
+/// `NotAuthorized` before initialization instead of panicking.
+fn require_admin(env: &Env) -> Result<Address, CreditOracleError> {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(CreditOracleError::NotAuthorized)?;
+    admin.require_auth();
+    Ok(admin)
+}
+
 /// Record a subject's first score computation in the unified counters:
 /// one subject/borrower increment plus their scored volume, in a single
 /// load/save instead of the two duplicated counter writes this replaces.
@@ -845,11 +869,23 @@ impl CreditOracle {
         save_dispute_stats(&env, &DisputeStats::default());
         // Keep the instance entry (Admin, Config, singletons) from archiving
         // after the default instance TTL window.
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "Initialized"),), admin.clone());
+        Ok(())
+    }
+
+    /// Admin-only maintenance: extend instance storage TTL so critical
+    /// configuration (`Admin`, `Config`, `IdentityOracleId`, `GovernanceId`,
+    /// protocol counters, `StorageVersion`) does not archive on an idle
+    /// contract with no dispute activity to bump it.
+    ///
+    /// Auth: admin only — verified via `require_admin`, matching
+    /// `identity-oracle` and `revocation-registry`.
+    pub fn maintain_storage(env: Env) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
+        require_admin(&env)?;
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -884,6 +920,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::ComputeCooldownLedgers, &ledgers);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "CooldownUpdated"),), ledgers);
         Ok(())
@@ -945,6 +982,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&feeder_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("FdrReg"),), feeder);
         Ok(())
     }
@@ -1036,6 +1074,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&lender_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("LndReg"),), lender);
         Ok(())
     }
@@ -1403,6 +1442,7 @@ impl CreditOracle {
         // Drop any legacy instance-storage entry for this type so the
         // instance entry stops carrying per-type weights.
         env.storage().instance().remove(&key);
+        extend_instance_ttl(&env);
         env.events()
             .publish((symbol_short!("VcWtSet"),), (type_name, weight));
         Ok(())
@@ -1468,6 +1508,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DecayFloorScore, &decay_floor_score);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("RecDecay"),),
@@ -1899,6 +1940,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::PendingWeightsEffectiveLedger, &effective_ledger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtProp"),),
@@ -1942,6 +1984,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .remove(&DataKey::PendingWeightsEffectiveLedger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtApply"),),
@@ -1993,6 +2036,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::IdentityOracleId, &identity_oracle_id);
+        extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "IdentityOracleUpdated"),),
             identity_oracle_id,
