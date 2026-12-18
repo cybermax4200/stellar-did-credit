@@ -66,7 +66,7 @@ mod tests {
         CreditOracle, CreditOracleClient, DataKey as CreditKey, ScoringWeights, TxStats,
     };
     use governance::{DataKey as GovernanceKey, Governance, GovernanceClient};
-    use identity_oracle::{IdentityOracle, IdentityOracleClient};
+    use identity_oracle::{DataKey as IdentityKey, IdentityOracle, IdentityOracleClient};
     use revocation_registry::{
         RevocationKey, RevocationRegistry, RevocationRegistryClient, RevocationRegistryError,
     };

@@ -2706,13 +2706,13 @@ mod tests {
         // Execute migration
         client.migrate();
 
-        // Verify StorageVersion is now set to 2
+        // Verify StorageVersion is now set to 3
         let version_after: Option<u32> = env.as_contract(&contract_id, || {
             env.storage()
                 .instance()
                 .get(&identity_oracle::DataKey::StorageVersion)
         });
-        assert_eq!(version_after, Some(2u32));
+        assert_eq!(version_after, Some(3u32));
 
         // Verify reads still work properly after migration
         let issuers_list = client.list_issuers();
@@ -2741,7 +2741,7 @@ mod tests {
                 .instance()
                 .get(&identity_oracle::DataKey::StorageVersion)
         });
-        assert_eq!(version_idempotent, Some(2u32));
+        assert_eq!(version_idempotent, Some(3u32));
     }
 
     // -- Compute-score cooldown tests --------------------------------------
