@@ -242,6 +242,11 @@ fn record_revocation_entry(
         }
     }
 
+    env.storage().persistent().extend_ttl(
+        &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
     env.storage()
         .persistent()
         .set(&RevocationKey::Status(vc_hash.clone()), &true);
@@ -263,6 +268,11 @@ fn record_revocation_entry(
     );
     env.storage().persistent().extend_ttl(
         &RevocationKey::RevocationReason(vc_hash.clone()),
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
+    env.storage().persistent().extend_ttl(
+        &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
         PERS_TTL_THRESHOLD,
         PERS_TTL_EXTEND,
     );
@@ -759,35 +769,16 @@ impl RevocationRegistry {
             }
         }
 
-            env.storage()
-                .persistent()
-                .set(&RevocationKey::Status(vc_hash.clone()), &true);
-            env.storage()
-                .persistent()
-                .set(&RevocationKey::IssuerOfVC(vc_hash.clone()), &issuer);
-            env.storage()
-                .persistent()
-                .set(&RevocationKey::RevocationReason(vc_hash.clone()), &0u32);
-            env.storage().persistent().extend_ttl(
-                &RevocationKey::Status(vc_hash.clone()),
-                PERS_TTL_THRESHOLD,
-                PERS_TTL_EXTEND,
-            );
-            env.storage().persistent().extend_ttl(
-                &RevocationKey::IssuerOfVC(vc_hash.clone()),
-                PERS_TTL_THRESHOLD,
-                PERS_TTL_EXTEND,
-            );
-            env.storage().persistent().extend_ttl(
-                &RevocationKey::RevocationReason(vc_hash.clone()),
-                PERS_TTL_THRESHOLD,
-                PERS_TTL_EXTEND,
-            );
-            env.storage().persistent().extend_ttl(
-                &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
-                PERS_TTL_THRESHOLD,
-                PERS_TTL_EXTEND,
-            );
+        finalize_batch_revocation(
+            &env,
+            &issuer,
+            &count_key,
+            count,
+            list_modified,
+            vc_hashes.len(),
+        );
+        Ok(())
+    }
 
     /// Batch-revoke credentials with per-entry subject addresses and reason codes (`0..=4`).
     ///

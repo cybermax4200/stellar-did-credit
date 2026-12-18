@@ -705,6 +705,30 @@ fn bump_dispute_stats_ttl(env: &Env) {
         .extend_ttl(INSTANCE_BUMP_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
 }
 
+/// Extend the instance entry TTL when it falls below
+/// `INSTANCE_BUMP_THRESHOLD`, restoring it to `INSTANCE_BUMP_AMOUNT` ledgers
+/// from the current ledger. The instance entry holds `Admin`, `Config`,
+/// `IdentityOracleId`, `GovernanceId` and the other singletons, so letting it
+/// archive would brick the oracle even while persistent entries survive.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+/// Require authorization from the stored admin (matching `maintain_storage`
+/// in `identity-oracle` and `revocation-registry`). Returns
+/// `NotAuthorized` before initialization instead of panicking.
+fn require_admin(env: &Env) -> Result<Address, CreditOracleError> {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(CreditOracleError::NotAuthorized)?;
+    admin.require_auth();
+    Ok(admin)
+}
+
 /// Record a subject's first score computation in the unified counters:
 /// one subject/borrower increment plus their scored volume, in a single
 /// load/save instead of the two duplicated counter writes this replaces.
@@ -988,11 +1012,23 @@ impl CreditOracle {
         save_dispute_stats(&env, &DisputeStats::default());
         // Keep the instance entry (Admin, Config, singletons) from archiving
         // after the default instance TTL window.
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "Initialized"),), admin.clone());
+        Ok(())
+    }
+
+    /// Admin-only maintenance: extend instance storage TTL so critical
+    /// configuration (`Admin`, `Config`, `IdentityOracleId`, `GovernanceId`,
+    /// protocol counters, `StorageVersion`) does not archive on an idle
+    /// contract with no dispute activity to bump it.
+    ///
+    /// Auth: admin only — verified via `require_admin`, matching
+    /// `identity-oracle` and `revocation-registry`.
+    pub fn maintain_storage(env: Env) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
+        require_admin(&env)?;
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -1020,6 +1056,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::ComputeCooldownLedgers, &ledgers);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "CooldownUpdated"),), ledgers);
         Ok(())
@@ -1073,6 +1110,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&feeder_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("FdrReg"),), feeder);
         Ok(())
     }
@@ -1148,6 +1186,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&lender_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("LndReg"),), lender);
         Ok(())
     }
@@ -1249,7 +1288,9 @@ impl CreditOracle {
     ///
     /// Feeder authorization is checked once at the entrypoint. Enforces a maximum
     /// batch size of `MAX_BATCH_SIZE` (50 entries) and updates persistent storage
-    /// and TTL for all subjects.
+    /// and TTL for all subjects. Emits one `TxStatsUpdated` event per entry with
+    /// the same topic/payload schema as `update_tx_stats`, so indexers need only
+    /// one parser for both entrypoints.
     pub fn batch_update_tx_stats(
         env: Env,
         feeder: Address,
@@ -1281,6 +1322,18 @@ impl CreditOracle {
             env.storage()
                 .persistent()
                 .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.events().publish(
+                (
+                    Symbol::new(&env, "TxStatsUpdated"),
+                    entry.subject.clone(),
+                    feeder.clone(),
+                ),
+                (
+                    entry.stats.volume_30d,
+                    entry.stats.tx_count_30d,
+                    entry.stats.avg_counterparties,
+                ),
+            );
         }
         Ok(())
     }
@@ -1332,7 +1385,9 @@ impl CreditOracle {
     /// Record repayments for multiple subjects in one authorized invocation.
     ///
     /// Validates all amounts before writing, and enforces a maximum batch size
-    /// of `MAX_BATCH_SIZE` (50 entries).
+    /// of `MAX_BATCH_SIZE` (50 entries). Emits one `RepaymentRecorded` event per
+    /// entry with the same topic/payload schema as `record_repayment`, so
+    /// indexers need only one parser for both entrypoints.
     pub fn batch_record_repayments(
         env: Env,
         lender: Address,
@@ -1365,13 +1420,12 @@ impl CreditOracle {
         for entry in entries.iter() {
             apply_repayment(&env, &entry, current_version);
             env.events().publish(
-                (symbol_short!("Repay"),),
                 (
-                    lender.clone(),
+                    Symbol::new(&env, "RepaymentRecorded"),
                     entry.subject.clone(),
-                    entry.amount,
-                    entry.on_time,
+                    lender.clone(),
                 ),
+                (entry.amount, entry.on_time),
             );
         }
         if !entries.is_empty() {
@@ -1495,6 +1549,7 @@ impl CreditOracle {
         // Drop any legacy instance-storage entry for this type so the
         // instance entry stops carrying per-type weights.
         env.storage().instance().remove(&key);
+        extend_instance_ttl(&env);
         env.events()
             .publish((symbol_short!("VcWtSet"),), (type_name, weight));
         Ok(())
@@ -1552,6 +1607,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DecayFloorScore, &decay_floor_score);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("RecDecay"),),
@@ -1713,7 +1769,38 @@ impl CreditOracle {
                 soroban_sdk::vec![&env, subject.clone().into_val(&env)],
             );
             if is_deactivated {
+                // Issue #1321: overwrite any stale stored score so
+                // `get_score` reflects the drop to MIN_SCORE instead of a
+                // pre-deactivation high score, and stamp
+                // `computed_at_ledger` so the cooldown check at the top of
+                // `compute_score` applies to subsequent calls (otherwise a
+                // deactivated subject could append to `ScoreHistory` on
+                // every ledger).
+                let previous_score = env
+                    .storage()
+                    .persistent()
+                    .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
+                    .map(|prev| prev.score);
+                let score_key = DataKey::Score(subject.clone());
+                env.storage().persistent().set(
+                    &score_key,
+                    &ScoreRecord {
+                        score: MIN_SCORE,
+                        last_updated: env.ledger().timestamp(),
+                        vc_count: 0,
+                        repayment_rate: 0,
+                        tx_volume_30d: 0,
+                        previous_score,
+                        computed_at_ledger: env.ledger().sequence(),
+                        stale: false,
+                    },
+                );
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
                 append_score_history(&env, &subject, MIN_SCORE);
+                env.events()
+                    .publish((symbol_short!("Score"),), (subject.clone(), MIN_SCORE));
                 return Ok(MIN_SCORE);
             }
 
@@ -1808,52 +1895,53 @@ impl CreditOracle {
             .checked_div(repayment.total_count as u64)
             .unwrap_or(0) as u32;
 
+        // Issue #1322: always rewrite the score record and extend its
+        // persistent TTL, even when the tracked inputs are unchanged.
+        // Skipping the write left `last_updated`/`computed_at_ledger`
+        // frozen, so an expired or stale score could never become fresh
+        // again (and its storage entry could be archived) unless one of
+        // the tracked fields happened to change.
         let mut previous_score: Option<u32> = None;
-        let mut needs_write = true;
         let mut is_first_computation = true;
         if let Some(prev) = env
             .storage()
             .persistent()
             .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
         {
-            if prev.score == score
+            // Preserve the recorded previous score on an unchanged-input
+            // refresh; only a changed computation rolls it forward.
+            previous_score = if prev.score == score
                 && prev.vc_count == vc_count
                 && prev.repayment_rate == repayment_rate
                 && prev.tx_volume_30d == tx_stats.volume_30d
             {
-                needs_write = false;
-            }
-            previous_score = Some(prev.score);
+                prev.previous_score
+            } else {
+                Some(prev.score)
+            };
             is_first_computation = false;
         }
 
-        let _is_first = !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Score(subject.clone()));
-
-        if needs_write {
-            if is_first_computation {
-                record_first_score(&env, tx_stats.volume_30d);
-            }
-            let score_key = DataKey::Score(subject.clone());
-            env.storage().persistent().set(
-                &score_key,
-                &ScoreRecord {
-                    score,
-                    last_updated: env.ledger().timestamp(),
-                    vc_count,
-                    repayment_rate,
-                    tx_volume_30d: tx_stats.volume_30d,
-                    previous_score,
-                    computed_at_ledger: env.ledger().sequence(),
-                    stale: false,
-                },
-            );
-            env.storage()
-                .persistent()
-                .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        if is_first_computation {
+            record_first_score(&env, tx_stats.volume_30d);
         }
+        let score_key = DataKey::Score(subject.clone());
+        env.storage().persistent().set(
+            &score_key,
+            &ScoreRecord {
+                score,
+                last_updated: env.ledger().timestamp(),
+                vc_count,
+                repayment_rate,
+                tx_volume_30d: tx_stats.volume_30d,
+                previous_score,
+                computed_at_ledger: env.ledger().sequence(),
+                stale: false,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
 
         append_score_history(&env, &subject, score);
 
@@ -1990,6 +2078,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::PendingWeightsEffectiveLedger, &effective_ledger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtProp"),),
@@ -2033,6 +2122,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .remove(&DataKey::PendingWeightsEffectiveLedger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtApply"),),
@@ -2076,6 +2166,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::IdentityOracleId, &identity_oracle_id);
+        extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "IdentityOracleUpdated"),),
             identity_oracle_id,
@@ -2166,13 +2257,27 @@ impl CreditOracle {
     }
 
     /// Upgrade the contract WASM in-place, preserving address and all stored state.
+    ///
+    /// Emits an `Upgrade` event carrying the new WASM hash, matching the
+    /// identity-oracle and revocation-registry contracts.
     pub fn upgrade(
         env: Env,
         admin: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), CreditOracleError> {
-        require_admin(&env, &admin)?;
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != stored_admin {
+            return Err(CreditOracleError::NotAuthorized);
+        }
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
         Ok(())
     }
 
@@ -2347,6 +2452,9 @@ impl CreditOracle {
     /// A positive amount requires `set_dispute_bond_token` to have configured a
     /// token contract first.
     ///
+    /// Emits a `DisputeBondSet` event carrying the new amount (`0` disables
+    /// bonds) so indexers can track the configuration.
+    ///
     /// Auth: admin only.
     pub fn set_dispute_bond(
         env: Env,
@@ -2364,6 +2472,8 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DisputeBondAmount, &amount);
+        env.events()
+            .publish((Symbol::new(&env, "DisputeBondSet"),), amount);
         Ok(())
     }
 
@@ -2381,6 +2491,9 @@ impl CreditOracle {
     /// asset. Changing the token does not affect bonds already escrowed for
     /// pending disputes, because each bond records the token it was paid in.
     ///
+    /// Emits a `DisputeBondTokenSet` event carrying the new token address so
+    /// indexers can track the configuration.
+    ///
     /// Auth: admin only.
     pub fn set_dispute_bond_token(
         env: Env,
@@ -2391,6 +2504,8 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DisputeBondToken, &token);
+        env.events()
+            .publish((Symbol::new(&env, "DisputeBondTokenSet"),), token);
         Ok(())
     }
 
@@ -3186,6 +3301,93 @@ mod tests {
         assert_eq!(event_score, score, "event score mismatch");
     }
 
+    /// Issue #1321: `compute_score` for a deactivated subject must overwrite
+    /// the stored `DataKey::Score` record with MIN_SCORE, emit the standard
+    /// `Score` event, and stamp `computed_at_ledger` so the cooldown blocks
+    /// repeat calls (and `ScoreHistory` spam) instead of leaving the stale
+    /// pre-deactivation score readable via `get_score`.
+    #[test]
+    fn test_compute_score_deactivated_subject_overwrites_stored_score() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let identity_oracle_id = env.register(identity_oracle::IdentityOracle, ());
+        let identity_client =
+            identity_oracle::IdentityOracleClient::new(&env, &identity_oracle_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        identity_client.initialize(&admin);
+        client.set_compute_cooldown_ledgers(&admin, &10);
+
+        // Give the subject a stale high score before deactivation (cached VC
+        // count path, before the identity-oracle is linked).
+        client.register_feeder(&admin, &feeder);
+        client.set_vc_count(&feeder, &subject, &5);
+        let stale_score = client.compute_score(&subject);
+        assert!(stale_score > MIN_SCORE, "expected stale score > 300");
+        assert_eq!(client.get_score(&subject).unwrap().score, stale_score);
+
+        // Link the identity-oracle and deactivate the subject.
+        client.set_identity_oracle(&admin, &identity_oracle_id);
+        identity_client.deactivate_identity(&subject);
+        assert!(identity_client.is_deactivated(&subject));
+
+        // Advance past the cooldown from the stale computation.
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 10);
+        let computed_at = env.ledger().sequence();
+        let score = client.compute_score(&subject);
+        assert_eq!(score, MIN_SCORE);
+
+        // The standard Score event must fire with (subject, MIN_SCORE).
+        let events = env.events().all();
+        let mut score_event_count = 0u32;
+        for (event_contract_id, topics, data) in events.iter() {
+            if event_contract_id != contract_id || topics.len() != 1 {
+                continue;
+            }
+            let topic_sym: Symbol = topics
+                .get(0)
+                .unwrap()
+                .try_into_val(&env)
+                .expect("topic should be a Symbol");
+            if topic_sym != symbol_short!("Score") {
+                continue;
+            }
+            let (event_subject, event_score): (Address, u32) = data
+                .try_into_val(&env)
+                .expect("data should be (Address, u32)");
+            assert_eq!(event_subject, subject);
+            assert_eq!(event_score, MIN_SCORE);
+            score_event_count += 1;
+        }
+        assert_eq!(score_event_count, 1, "expected exactly one Score event");
+
+        // get_score must now return the overwritten MIN_SCORE record.
+        let record = client
+            .get_score(&subject)
+            .expect("score record should exist after deactivated compute");
+        assert_eq!(record.score, 300);
+        assert_eq!(record.vc_count, 0);
+        assert_eq!(record.previous_score, Some(stale_score));
+        assert_eq!(record.computed_at_ledger, computed_at);
+        assert_eq!(record.last_updated, env.ledger().timestamp());
+        assert!(!record.stale);
+
+        // Cooldown applies normally: an immediate repeat call is rejected
+        // and does not append another ScoreHistory entry.
+        let history_len = client.get_score_history(&subject).len();
+        assert_eq!(
+            client.try_compute_score(&subject),
+            Err(Ok(CreditOracleError::ComputeCooldownActive))
+        );
+        assert_eq!(client.get_score_history(&subject).len(), history_len);
+    }
+
     #[test]
     fn test_counterparty_bonus_adds_points() {
         let env = Env::default();
@@ -3947,6 +4149,252 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_update_tx_stats_emits_tx_stats_updated_per_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        let stats1 = TxStats {
+            volume_30d: 5_000_000,
+            tx_count_30d: 42,
+            avg_counterparties: 7,
+        };
+        let stats2 = TxStats {
+            volume_30d: 9_000,
+            tx_count_30d: 3,
+            avg_counterparties: 2,
+        };
+
+        // Reference event from the single-entry entrypoint.
+        env.events().all();
+        client.update_tx_stats(&feeder, &subject1, &stats1);
+        let single_events = env.events().all();
+        assert_eq!(single_events.len(), 1, "expected exactly one event");
+        let (_, single_topics, single_data) = single_events.get(0).unwrap();
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject1.clone(),
+            stats: stats1.clone(),
+        });
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject2.clone(),
+            stats: stats2.clone(),
+        });
+        client.batch_update_tx_stats(&feeder, &entries);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2, "expected one event per batch entry");
+
+        // The first batch event must match the single-entry event exactly:
+        // same topics (name, subject, feeder) and same data payload.
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics, single_topics, "batch topics must match single");
+        let batch_data: (i128, u32, u32) = data
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        let single_payload: (i128, u32, u32) = single_data
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        assert_eq!(batch_data, single_payload, "batch data must match single");
+        assert_eq!(batch_data, (5_000_000, 42, 7));
+
+        // The second entry emits its own event with its subject and stats.
+        let (_, topics2, data2) = events.get(1).unwrap();
+        assert_eq!(topics2.len(), 3);
+        let topic_sym: Symbol = topics2
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "TxStatsUpdated"));
+        let event_subject: Address = topics2
+            .get(1)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("subject topic should be an Address");
+        assert_eq!(event_subject, subject2, "event subject mismatch");
+        let event_feeder: Address = topics2
+            .get(2)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("feeder topic should be an Address");
+        assert_eq!(event_feeder, feeder, "event feeder mismatch");
+        let payload2: (i128, u32, u32) = data2
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        assert_eq!(payload2, (9_000, 3, 2));
+    }
+
+    #[test]
+    fn test_batch_record_repayments_emits_repayment_recorded_per_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let lender = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_lender(&admin, &lender);
+
+        // Reference event from the single-entry entrypoint.
+        env.events().all();
+        client.record_repayment(&lender, &subject1, &1_000, &true);
+        let single_events = env.events().all();
+        assert_eq!(single_events.len(), 1, "expected exactly one event");
+        let (_, single_topics, single_data) = single_events.get(0).unwrap();
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(RepaymentEntry {
+            subject: subject1.clone(),
+            amount: 1_000,
+            on_time: true,
+        });
+        entries.push_back(RepaymentEntry {
+            subject: subject2.clone(),
+            amount: 2_500,
+            on_time: false,
+        });
+        client.batch_record_repayments(&lender, &entries);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2, "expected one event per batch entry");
+
+        // The first batch event must match the single-entry event exactly:
+        // same topics (name, subject, lender) and same data payload. In
+        // particular the legacy `Repay` topic must no longer be emitted.
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics, single_topics, "batch topics must match single");
+        let batch_data: (i128, bool) = data
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        let single_payload: (i128, bool) = single_data
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        assert_eq!(batch_data, single_payload, "batch data must match single");
+        assert_eq!(batch_data, (1_000, true));
+
+        // The second entry emits its own event with its subject and payload.
+        let (_, topics2, data2) = events.get(1).unwrap();
+        assert_eq!(topics2.len(), 3);
+        let topic_sym: Symbol = topics2
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "RepaymentRecorded"));
+        let event_subject: Address = topics2
+            .get(1)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("subject topic should be an Address");
+        assert_eq!(event_subject, subject2, "event subject mismatch");
+        let event_lender: Address = topics2
+            .get(2)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("lender topic should be an Address");
+        assert_eq!(event_lender, lender, "event lender mismatch");
+        let payload2: (i128, bool) = data2
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        assert_eq!(payload2, (2_500, false));
+    }
+
+    #[test]
+    fn test_set_dispute_bond_and_token_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+
+        // `events().all()` only returns the last invocation's events, so
+        // capture each setter's event separately.
+        env.events().all();
+        client.set_dispute_bond_token(&admin, &token_id);
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics.len(), 1);
+        let topic_sym: Symbol = topics
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "DisputeBondTokenSet"));
+        let event_token: Address = data
+            .try_into_val(&env)
+            .expect("data should be the token Address");
+        assert_eq!(event_token, token_id, "event token mismatch");
+
+        client.set_dispute_bond(&admin, &100);
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        let (_, topics, data) = events.get(0).unwrap();
+        assert_eq!(topics.len(), 1);
+        let topic_sym: Symbol = topics
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "DisputeBondSet"));
+        let event_amount: i128 = data.try_into_val(&env).expect("data should be i128");
+        assert_eq!(event_amount, 100, "event amount mismatch");
+    }
+
+    #[test]
+    fn test_upgrade_emits_wasm_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Soroban SDK doctest contract, used as a valid upgrade target
+        // (same fixture the identity-oracle upgrade test uses).
+        let wasm = include_bytes!("../../identity-oracle/test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+
+        env.events().all();
+        client.upgrade(&admin, &hash);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        let (id, topics, data) = events.get(0).unwrap();
+        assert_eq!(id, contract_id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(emitted, hash);
+    }
+
+    #[test]
     fn test_list_feeders_returns_only_currently_registered() {
         let env = Env::default();
         env.mock_all_auths();
@@ -4623,7 +5071,68 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_score_skips_write_when_inputs_unchanged() {
+    fn test_compute_score_refreshes_expired_score_with_unchanged_inputs() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+
+        env.ledger().set_timestamp(1_000);
+        let first_score = client.compute_score(&subject);
+        let record1 = client.get_score(&subject).unwrap();
+        assert!(!client.is_score_expired(&subject, &100));
+        assert!(!record1.stale);
+
+        // Let the score expire and go stale, and run its persistent TTL
+        // down below the extension threshold, without changing any
+        // scoring input. The instance entry (500,000 ledgers) is still
+        // alive at +450,000, as is the score entry itself.
+        env.ledger().set_timestamp(1_000 + 500);
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 450_000);
+        assert!(client.is_score_expired(&subject, &100));
+        assert!(client.get_score(&subject).unwrap().stale);
+        env.as_contract(&contract_id, || {
+            let ttl = env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Score(subject.clone()));
+            assert!(ttl < PERS_TTL_THRESHOLD, "ttl {ttl} should need extension");
+        });
+
+        // Issue #1322: recomputing with unchanged inputs must refresh
+        // freshness and TTL instead of skipping the write.
+        let refreshed_score = client.compute_score(&subject);
+        assert_eq!(refreshed_score, first_score);
+        assert!(!client.is_score_expired(&subject, &100));
+
+        let record2 = client.get_score(&subject).unwrap();
+        assert!(!record2.stale);
+        assert_eq!(record2.score, record1.score);
+        assert_eq!(record2.vc_count, record1.vc_count);
+        assert_eq!(record2.repayment_rate, record1.repayment_rate);
+        assert_eq!(record2.tx_volume_30d, record1.tx_volume_30d);
+        assert_eq!(record2.previous_score, record1.previous_score);
+        assert_eq!(record2.last_updated, 1_500);
+        assert_eq!(record2.computed_at_ledger, env.ledger().sequence());
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Score(subject.clone())),
+                PERS_TTL_EXTEND,
+                "score entry TTL must be extended on refresh",
+            );
+        });
+    }
+
+    #[test]
+    fn test_compute_score_refreshes_freshness_when_inputs_unchanged() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(CreditOracle, ());
@@ -4642,12 +5151,18 @@ mod tests {
             .set_sequence_number(env.ledger().sequence() + 1);
         env.ledger().set_timestamp(env.ledger().timestamp() + 100);
 
-        // Second computation with identical inputs â€” write is skipped
+        // Second computation with identical inputs (issue #1322): the
+        // record is still rewritten so its freshness advances.
         client.compute_score(&subject);
         let record2 = client.get_score(&subject).unwrap();
 
-        // Timestamp shouldn't change because write was skipped
-        assert_eq!(record1.last_updated, record2.last_updated);
+        assert_eq!(record2.score, record1.score);
+        assert_eq!(record2.vc_count, record1.vc_count);
+        assert_eq!(record2.repayment_rate, record1.repayment_rate);
+        assert_eq!(record2.tx_volume_30d, record1.tx_volume_30d);
+        assert_eq!(record2.previous_score, record1.previous_score);
+        assert_eq!(record2.last_updated, record1.last_updated + 100);
+        assert_eq!(record2.computed_at_ledger, record1.computed_at_ledger + 1);
 
         // Change an input (anchor a VC)
         let feeder = Address::generate(&env);
@@ -4667,6 +5182,7 @@ mod tests {
         // Write occurred, so timestamp is updated
         assert!(record3.last_updated > record2.last_updated);
         assert_eq!(record3.vc_count, 1);
+        assert_eq!(record3.previous_score, Some(record2.score));
     }
 
     #[test]

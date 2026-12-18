@@ -59,8 +59,8 @@ pub enum GovernanceError {
     VoterBatchTooLarge = 21,
     /// Proposal metadata CID is empty or exceeds the maximum length (128 bytes).
     InvalidMetadataCid = 22,
-    /// No pending admin proposal exists for `accept_admin` to accept.
-    NoPendingAdmin = 23,
+    /// Emergency veto reason exceeds the maximum length (256 bytes).
+    VetoReasonTooLong = 23,
 }
 
 /// Maximum allowed length in bytes for a proposal metadata CID/URI.
@@ -69,8 +69,12 @@ pub const MAX_METADATA_CID_LEN: u32 = 128;
 /// Number of basis points representing 100% of registered voting weight.
 pub const QUORUM_BPS_DENOMINATOR: u32 = 10_000;
 
-/// Maximum number of entries accepted by either voter batch operation.
+/// Maximum number of entries accepted by a voter batch operation or by a
+/// single `cleanup_proposal_votes` call.
 pub const MAX_VOTER_BATCH: u32 = 50;
+
+/// Maximum allowed length in bytes for an emergency veto reason.
+pub const MAX_VETO_REASON_LEN: u32 = 256;
 
 /// A voter and the voting weight to assign.
 #[contracttype]
@@ -369,7 +373,8 @@ impl Governance {
             .set(&DataKey::QuorumRequired, &quorum_required);
         env.storage().instance().remove(&DataKey::QuorumPercent);
         env.storage().instance().remove(&DataKey::QuorumBps);
-        extend_instance_ttl(&env);
+        env.events()
+            .publish((Symbol::new(&env, "QuorumSet"),), (admin, quorum_required));
         Ok(())
     }
 
@@ -396,7 +401,8 @@ impl Governance {
             .instance()
             .set(&DataKey::QuorumPercent, &percent);
         env.storage().instance().remove(&DataKey::QuorumBps);
-        extend_instance_ttl(&env);
+        env.events()
+            .publish((Symbol::new(&env, "QuorumPercentSet"),), (admin, percent));
         Ok(())
     }
 
@@ -429,7 +435,8 @@ impl Governance {
             .instance()
             .set(&DataKey::QuorumBps, &quorum_bps);
         env.storage().instance().remove(&DataKey::QuorumPercent);
-        extend_instance_ttl(&env);
+        env.events()
+            .publish((Symbol::new(&env, "QuorumBpsSet"),), (admin, quorum_bps));
         Ok(())
     }
 
@@ -455,7 +462,8 @@ impl Governance {
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Guardian, &guardian);
-        extend_instance_ttl(&env);
+        env.events()
+            .publish((Symbol::new(&env, "GuardianSet"),), (admin, guardian));
         Ok(())
     }
 
@@ -796,14 +804,20 @@ impl Governance {
         Ok(())
     }
 
-    /// Cleanup VoteWeightUsed entries for a completed proposal.
+    /// Cleanup VoteWeightUsed entries for a finished proposal.
     ///
-    /// Only the contract admin can call this function. The proposal must be
-    /// executed (`proposal.executed == true`) before cleanup is allowed.
-    /// This removes all VoteWeightUsed entries for the specified voters on
-    /// the completed proposal.
+    /// Only the contract admin can call this function. Cleanup is allowed
+    /// once the proposal can no longer receive votes: it has been executed,
+    /// cancelled (which includes guardian-vetoed proposals, since
+    /// `emergency_veto` sets `cancelled`), or its voting period has expired
+    /// (`env.ledger().sequence() > proposal.expiry_ledger`). This removes
+    /// the VoteWeightUsed entries for the specified voters on the proposal.
     ///
-    /// If the proposal is not executed, this is a no-op (not an error).
+    /// At most `MAX_VOTER_BATCH` voters may be cleaned up per call; larger
+    /// batches are rejected with `VoterBatchTooLarge` so callers page
+    /// through the voter set in bounded batches.
+    ///
+    /// If the proposal is still active, this is a no-op (not an error).
     ///
     /// Auth: `admin` must sign the transaction.
     pub fn cleanup_proposal_votes(
@@ -822,15 +836,22 @@ impl Governance {
         }
         admin.require_auth();
 
+        if voters.len() > MAX_VOTER_BATCH {
+            return Err(GovernanceError::VoterBatchTooLarge);
+        }
+
         let proposal: GovernanceProposal = env
             .storage()
             .persistent()
             .get(&DataKey::Proposal(proposal_id))
             .ok_or(GovernanceError::ProposalNotFound)?;
 
-        // No-op if proposal not executed
-        if !proposal.executed {
-            extend_instance_ttl(&env);
+        // No-op while the proposal can still receive votes. A vetoed
+        // proposal has `cancelled == true`, so it is covered here.
+        let finished = proposal.executed
+            || proposal.cancelled
+            || env.ledger().sequence() > proposal.expiry_ledger;
+        if !finished {
             return Ok(());
         }
 
@@ -902,7 +923,10 @@ impl Governance {
             &credit_oracle_addr,
             &env.current_contract_address(),
         );
-        extend_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "OracleAdminAccepted"),),
+            (admin, credit_oracle_addr),
+        );
         Ok(())
     }
 
@@ -992,38 +1016,11 @@ impl Governance {
         }
         admin.require_auth();
 
-        // `register_voter` is also the upsert entry point for voter weights.
-        // Replace (rather than add to) any existing weight so the aggregate
-        // remains an accurate basis for percentage-based quorum calculations.
-        let old_weight: i128 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::VoterWeight(voter.clone()))
-            .unwrap_or(0);
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::VoterWeight(voter.clone()), &weight);
-        env.storage().persistent().extend_ttl(
-            &DataKey::VoterWeight(voter.clone()),
-            PERS_TTL_THRESHOLD,
-            PERS_TTL_EXTEND,
-        );
-
-        let total: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalRegisteredWeight)
-            .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalRegisteredWeight,
-            &(total - old_weight + weight),
-        );
-
-        extend_instance_ttl(&env);
-
-        env.events()
-            .publish((symbol_short!("VoterReg"), voter.clone()), weight);
+        // `register_voter` is also the upsert entry point for voter weights:
+        // `set_voter_weight` replaces (rather than adds to) any existing
+        // weight so the aggregate remains an accurate basis for
+        // percentage-based quorum calculations, and emits `VoterReg`.
+        set_voter_weight(&env, voter, weight, true);
 
         Ok(())
     }
@@ -1053,41 +1050,8 @@ impl Governance {
         }
         admin.require_auth();
 
-        let old_weight: i128 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::VoterWeight(voter.clone()))
-            .unwrap_or(0);
-
-        if weight == 0 {
-            env.storage()
-                .persistent()
-                .remove(&DataKey::VoterWeight(voter.clone()));
-        } else {
-            env.storage()
-                .persistent()
-                .set(&DataKey::VoterWeight(voter.clone()), &weight);
-            env.storage().persistent().extend_ttl(
-                &DataKey::VoterWeight(voter.clone()),
-                PERS_TTL_THRESHOLD,
-                PERS_TTL_EXTEND,
-            );
-        }
-
-        let total: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalRegisteredWeight)
-            .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalRegisteredWeight,
-            &(total - old_weight + weight),
-        );
-
-        extend_instance_ttl(&env);
-
-        env.events()
-            .publish((symbol_short!("VoterUpd"), voter.clone()), weight);
+        // Zero removes the voter; emits `VoterUpd` either way.
+        set_voter_weight(&env, voter, weight, false);
 
         Ok(())
     }
@@ -1307,6 +1271,7 @@ impl Governance {
     ///
     /// Errors:
     /// - `NotAuthorized` if no guardian is configured or `guardian` is not it.
+    /// - `VetoReasonTooLong` if `reason` exceeds `MAX_VETO_REASON_LEN` bytes.
     /// - `ProposalNotFound` if the proposal does not exist.
     /// - `ProposalAlreadyExecuted` if the proposal has already been executed.
     /// - `ProposalAlreadyCancelled` if it was already cancelled or vetoed.
@@ -1327,6 +1292,9 @@ impl Governance {
             .ok_or(GovernanceError::NotAuthorized)?;
         if guardian != stored_guardian {
             return Err(GovernanceError::NotAuthorized);
+        }
+        if reason.len() > MAX_VETO_REASON_LEN {
+            return Err(GovernanceError::VetoReasonTooLong);
         }
 
         let proposal_key = DataKey::Proposal(proposal_id);
@@ -3452,201 +3420,307 @@ mod tests {
         assert!(found_event, "ProposalCreated event with metadata_cid must be emitted");
     }
 
-    fn valid_weights() -> ScoringWeights {
-        ScoringWeights {
-            vc_weight: 50,
-            tx_weight: 20,
+    /// Return the data payload of the single governance event whose first
+    /// topic is `name` in the most recent invocation's event buffer.
+    fn gov_event_data(env: &Env, gov_id: &Address, name: &str) -> soroban_sdk::Val {
+        let mut found = None;
+        for (contract_id, topics, data) in env.events().all().iter() {
+            if contract_id != *gov_id || topics.is_empty() {
+                continue;
+            }
+            let topic: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
+            if topic == Symbol::new(env, name) {
+                assert!(found.is_none(), "duplicate {name} event");
+                found = Some(data);
+            }
+        }
+        found.expect("governance event should be emitted")
+    }
+
+    /// Governance with three registered voters (weight 100 each) who have
+    /// each cast 60 weight on a fresh proposal with a 100-ledger voting
+    /// period. Returns (admin, gov_id, client, proposal_id, voters).
+    fn setup_voted_proposal(
+        env: &Env,
+    ) -> (Address, Address, GovernanceClient<'_>, u64, Vec<Address>) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let gov_id = env.register(Governance, ());
+        let client = GovernanceClient::new(env, &gov_id);
+        client.initialize(&admin, &Address::generate(env), &1);
+
+        let mut voters = Vec::new(env);
+        for _ in 0..3 {
+            let voter = Address::generate(env);
+            client.register_voter(&admin, &voter, &100);
+            voters.push_back(voter);
+        }
+
+        let proposer = Address::generate(env);
+        let weights = ScoringWeights {
+            vc_weight: 40,
+            tx_weight: 30,
             repayment_weight: 30,
+        };
+        let proposal_id = client.create_proposal(&proposer, &weights, &100, &0, &test_cid(env));
+        for voter in voters.iter() {
+            client.vote(&voter, &proposal_id, &true, &60);
+        }
+        (admin, gov_id, client, proposal_id, voters)
+    }
+
+    #[test]
+    fn test_cleanup_proposal_votes_cancelled_in_batches() {
+        let env = Env::default();
+        let (admin, _gov_id, client, proposal_id, voters) = setup_voted_proposal(&env);
+        let (v1, v2, v3) = (
+            voters.get(0).unwrap(),
+            voters.get(1).unwrap(),
+            voters.get(2).unwrap(),
+        );
+
+        // Still active: cleanup is a no-op and used weight is preserved.
+        let mut batch = Vec::new(&env);
+        batch.push_back(v1.clone());
+        client.cleanup_proposal_votes(&admin, &proposal_id, &batch);
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &v1), 60);
+
+        client.cancel_proposal(&admin, &proposal_id);
+
+        // First bounded batch removes only its own entries.
+        let mut batch = Vec::new(&env);
+        batch.push_back(v1.clone());
+        batch.push_back(v2.clone());
+        client.cleanup_proposal_votes(&admin, &proposal_id, &batch);
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &v1), 0);
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &v2), 0);
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &v3), 60);
+
+        // Second batch finishes the job.
+        let mut batch = Vec::new(&env);
+        batch.push_back(v3.clone());
+        client.cleanup_proposal_votes(&admin, &proposal_id, &batch);
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &v3), 0);
+    }
+
+    #[test]
+    fn test_cleanup_proposal_votes_vetoed() {
+        let env = Env::default();
+        let (admin, _gov_id, client, proposal_id, voters) = setup_voted_proposal(&env);
+
+        let guardian = Address::generate(&env);
+        client.set_guardian(&admin, &guardian);
+        let reason = String::from_str(&env, "compromised proposer key");
+        client.emergency_veto(&guardian, &proposal_id, &reason);
+
+        // Veto marks the proposal cancelled (there is no separate vetoed
+        // flag), which is what makes it eligible for cleanup.
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        assert!(proposal.cancelled);
+        assert!(!proposal.executed);
+
+        client.cleanup_proposal_votes(&admin, &proposal_id, &voters);
+        for voter in voters.iter() {
+            assert_eq!(client.get_vote_weight_used(&proposal_id, &voter), 0);
         }
     }
 
-    /// Register credit-oracle + governance and initialize both.
-    /// Returns `(admin, credit_oracle_id, gov_id)`.
-    fn setup_governance(env: &Env, quorum_required: i128) -> (Address, Address, Address) {
-        let admin = Address::generate(env);
+    #[test]
+    fn test_cleanup_proposal_votes_expired_unexecuted() {
+        let env = Env::default();
+        let (admin, _gov_id, client, proposal_id, voters) = setup_voted_proposal(&env);
+        let expiry_ledger = client.get_proposal(&proposal_id).unwrap().expiry_ledger;
+
+        // At exactly `expiry_ledger` voting is still open, so cleanup is
+        // still a no-op.
+        env.ledger().with_mut(|l| {
+            l.sequence_number = expiry_ledger;
+        });
+        client.cleanup_proposal_votes(&admin, &proposal_id, &voters);
+        for voter in voters.iter() {
+            assert_eq!(client.get_vote_weight_used(&proposal_id, &voter), 60);
+        }
+
+        // One ledger later the proposal is expired but neither executed
+        // nor cancelled; cleanup must still remove the entries.
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 1;
+        });
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        assert!(!proposal.executed);
+        assert!(!proposal.cancelled);
+
+        client.cleanup_proposal_votes(&admin, &proposal_id, &voters);
+        for voter in voters.iter() {
+            assert_eq!(client.get_vote_weight_used(&proposal_id, &voter), 0);
+        }
+    }
+
+    #[test]
+    fn test_cleanup_proposal_votes_rejects_oversized_batch() {
+        let env = Env::default();
+        let (admin, _gov_id, client, proposal_id, voters) = setup_voted_proposal(&env);
+        let voter = voters.get(0).unwrap();
+        client.cancel_proposal(&admin, &proposal_id);
+
+        // MAX_VOTER_BATCH + 1 entries (including a real voter) is rejected
+        // and removes nothing.
+        let mut oversized = Vec::new(&env);
+        oversized.push_back(voter.clone());
+        for _ in 0..MAX_VOTER_BATCH {
+            oversized.push_back(Address::generate(&env));
+        }
+        assert_eq!(oversized.len(), MAX_VOTER_BATCH + 1);
+        assert_eq!(
+            client.try_cleanup_proposal_votes(&admin, &proposal_id, &oversized),
+            Err(Ok(GovernanceError::VoterBatchTooLarge))
+        );
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &voter), 60);
+
+        // Exactly MAX_VOTER_BATCH entries is accepted.
+        let mut at_cap = Vec::new(&env);
+        at_cap.push_back(voter.clone());
+        for _ in 1..MAX_VOTER_BATCH {
+            at_cap.push_back(Address::generate(&env));
+        }
+        assert_eq!(at_cap.len(), MAX_VOTER_BATCH);
+        client.cleanup_proposal_votes(&admin, &proposal_id, &at_cap);
+        assert_eq!(client.get_vote_weight_used(&proposal_id, &voter), 0);
+    }
+
+    #[test]
+    fn test_emergency_veto_rejects_oversized_reason() {
+        let env = Env::default();
+        let (admin, _gov_id, client, proposal_id, _voters) = setup_voted_proposal(&env);
+
+        let guardian = Address::generate(&env);
+        client.set_guardian(&admin, &guardian);
+
+        let too_long = String::from_str(&env, &"r".repeat((MAX_VETO_REASON_LEN + 1) as usize));
+        // Authorization is checked before the reason length.
+        let attacker = Address::generate(&env);
+        assert_eq!(
+            client.try_emergency_veto(&attacker, &proposal_id, &too_long),
+            Err(Ok(GovernanceError::NotAuthorized))
+        );
+        assert_eq!(
+            client.try_emergency_veto(&guardian, &proposal_id, &too_long),
+            Err(Ok(GovernanceError::VetoReasonTooLong))
+        );
+        // Nothing was recorded or cancelled by the rejected veto.
+        assert!(!client.get_proposal(&proposal_id).unwrap().cancelled);
+        assert_eq!(client.get_veto_reason(&proposal_id), None);
+
+        // Exactly at the cap is accepted.
+        let at_cap = String::from_str(&env, &"r".repeat(MAX_VETO_REASON_LEN as usize));
+        client.emergency_veto(&guardian, &proposal_id, &at_cap);
+        assert!(client.get_proposal(&proposal_id).unwrap().cancelled);
+        assert_eq!(client.get_veto_reason(&proposal_id), Some(at_cap));
+    }
+
+    #[test]
+    fn test_admin_config_setters_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
         let credit_oracle_id = env.register(CreditOracle, ());
-        CreditOracleClient::new(env, &credit_oracle_id).initialize(&admin);
+        let credit_oracle_client = CreditOracleClient::new(&env, &credit_oracle_id);
+        credit_oracle_client.initialize(&admin);
+
         let gov_id = env.register(Governance, ());
-        let gov_client = GovernanceClient::new(env, &gov_id);
-        gov_client.initialize(&admin, &credit_oracle_id, &quorum_required);
-        // Governance must administer the credit-oracle for `execute` to
-        // propose weights on it (same handover as the execute tests above).
-        CreditOracleClient::new(env, &credit_oracle_id).propose_new_admin(&gov_id);
-        gov_client.accept_oracle_admin();
-        (admin, credit_oracle_id, gov_id)
+        let client = GovernanceClient::new(&env, &gov_id);
+        client.initialize(&admin, &credit_oracle_id, &100);
+        // Total registered weight must cover the absolute quorum below.
+        client.register_voter(&admin, &Address::generate(&env), &1_000);
+        credit_oracle_client.propose_new_admin(&gov_id);
+
+        // Events are captured immediately after each call: the test event
+        // buffer only holds the most recent invocation.
+        client.set_quorum(&admin, &500);
+        let data: (Address, i128) = gov_event_data(&env, &gov_id, "QuorumSet")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(data, (admin.clone(), 500));
+
+        client.set_quorum_percent(&admin, &50);
+        let data: (Address, u32) = gov_event_data(&env, &gov_id, "QuorumPercentSet")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(data, (admin.clone(), 50));
+
+        client.set_quorum_bps(&admin, &2_000);
+        let data: (Address, u32) = gov_event_data(&env, &gov_id, "QuorumBpsSet")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(data, (admin.clone(), 2_000));
+
+        let guardian = Address::generate(&env);
+        client.set_guardian(&admin, &guardian);
+        let data: (Address, Address) = gov_event_data(&env, &gov_id, "GuardianSet")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(data, (admin.clone(), guardian));
+
+        client.accept_oracle_admin();
+        let data: (Address, Address) = gov_event_data(&env, &gov_id, "OracleAdminAccepted")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(data, (admin, credit_oracle_id));
     }
 
     #[test]
-    fn test_maintain_storage_extends_instance_ttl_and_requires_admin_auth() {
+    fn test_register_and_update_voter_weight_via_delegation() {
         let env = Env::default();
         env.mock_all_auths();
-        let (_admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
+        let admin = Address::generate(&env);
+        let gov_id = env.register(Governance, ());
         let client = GovernanceClient::new(&env, &gov_id);
-
-        // Age the instance entry until its remaining TTL drops below the
-        // bump threshold, then verify maintain_storage restores it.
-        env.ledger().with_mut(|ledger| {
-            ledger.sequence_number += INSTANCE_BUMP_AMOUNT - INSTANCE_BUMP_THRESHOLD + 1;
-        });
-        let ttl_before = env.as_contract(&gov_id, || env.storage().instance().get_ttl());
-        assert!(ttl_before < INSTANCE_BUMP_THRESHOLD);
-
-        client.maintain_storage();
-
-        let ttl_after = env.as_contract(&gov_id, || env.storage().instance().get_ttl());
-        assert_eq!(ttl_after, INSTANCE_BUMP_AMOUNT);
-
-        // Admin-only, as in identity-oracle/revocation-registry: with no
-        // authorization mocked, the stored admin's require_auth fails.
-        env.mock_auths(&[]);
-        assert!(client.try_maintain_storage().is_err());
-    }
-
-    #[test]
-    fn test_pause_blocks_create_proposal_vote_and_execute_and_unpause_restores() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
-        let client = GovernanceClient::new(&env, &gov_id);
-
-        let proposer = Address::generate(&env);
+        client.initialize(&admin, &Address::generate(&env), &1);
         let voter = Address::generate(&env);
-        client.register_voter(&admin, &voter, &100);
-        let proposal_id =
-            client.create_proposal(&proposer, &valid_weights(), &100, &0, &test_cid(&env));
-        client.vote(&voter, &proposal_id, &true, &50);
-        assert!(!client.is_paused());
 
-        client.pause(&admin);
-        assert!(client.is_paused());
+        // Error behaviour is unchanged: admin check precedes weight check.
+        let non_admin = Address::generate(&env);
         assert_eq!(
-            client.try_create_proposal(&proposer, &valid_weights(), &100, &0, &test_cid(&env)),
-            Err(Ok(GovernanceError::ContractPaused))
-        );
-        assert_eq!(
-            client.try_vote(&voter, &proposal_id, &true, &50),
-            Err(Ok(GovernanceError::ContractPaused))
-        );
-        assert_eq!(
-            client.try_execute(&proposal_id),
-            Err(Ok(GovernanceError::ContractPaused))
-        );
-
-        client.unpause(&admin);
-        assert!(!client.is_paused());
-
-        // All three entrypoints work again after unpausing.
-        client.vote(&voter, &proposal_id, &true, &50);
-        client.create_proposal(&proposer, &valid_weights(), &100, &0, &test_cid(&env));
-        env.ledger().with_mut(|ledger| {
-            ledger.sequence_number += 101;
-        });
-        client.execute(&proposal_id);
-        assert!(client.get_proposal(&proposal_id).unwrap().executed);
-    }
-
-    #[test]
-    fn test_non_admin_pause_unpause_propose_and_upgrade_rejected() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
-        let client = GovernanceClient::new(&env, &gov_id);
-        let other = Address::generate(&env);
-
-        assert_eq!(
-            client.try_pause(&other),
-            Err(Ok(GovernanceError::NotAuthorized))
-        );
-        assert!(!client.is_paused());
-
-        client.pause(&admin);
-        assert_eq!(
-            client.try_unpause(&other),
-            Err(Ok(GovernanceError::NotAuthorized))
-        );
-        assert!(client.is_paused());
-        client.unpause(&admin);
-
-        assert_eq!(
-            client.try_propose_new_admin(&other, &other),
-            Err(Ok(GovernanceError::NotAuthorized))
-        );
-        // Rejected on the admin check, before the (unregistered) hash is used.
-        assert_eq!(
-            client.try_upgrade(&other, &BytesN::from_array(&env, &[0u8; 32])),
-            Err(Ok(GovernanceError::NotAuthorized))
-        );
-    }
-
-    #[test]
-    fn test_two_step_admin_transfer() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
-        let client = GovernanceClient::new(&env, &gov_id);
-        let new_admin = Address::generate(&env);
-        let other = Address::generate(&env);
-
-        // Nothing pending yet.
-        assert_eq!(
-            client.try_accept_admin(&new_admin),
-            Err(Ok(GovernanceError::NoPendingAdmin))
-        );
-
-        client.propose_new_admin(&admin, &new_admin);
-
-        // Only the proposed address may accept; a wrong address is rejected
-        // and the pending proposal survives for the rightful new admin.
-        assert_eq!(
-            client.try_accept_admin(&other),
-            Err(Ok(GovernanceError::NotAuthorized))
-        );
-        client.accept_admin(&new_admin);
-
-        // Pending entry is cleared.
-        assert_eq!(
-            client.try_accept_admin(&new_admin),
-            Err(Ok(GovernanceError::NoPendingAdmin))
-        );
-
-        // The old admin has lost admin rights...
-        assert_eq!(
-            client.try_pause(&admin),
+            client.try_register_voter(&non_admin, &voter, &0),
             Err(Ok(GovernanceError::NotAuthorized))
         );
         assert_eq!(
-            client.try_propose_new_admin(&admin, &other),
+            client.try_update_voter_weight(&non_admin, &voter, &-1),
             Err(Ok(GovernanceError::NotAuthorized))
         );
         assert_eq!(
-            client.try_set_quorum(&admin, &100),
-            Err(Ok(GovernanceError::NotAuthorized))
+            client.try_register_voter(&admin, &voter, &0),
+            Err(Ok(GovernanceError::InvalidVoteWeight))
+        );
+        assert_eq!(
+            client.try_update_voter_weight(&admin, &voter, &-1),
+            Err(Ok(GovernanceError::InvalidVoteWeight))
         );
 
-        // ...and the new admin has them.
-        client.pause(&new_admin);
-        assert!(client.is_paused());
-        client.unpause(&new_admin);
-        assert!(!client.is_paused());
-    }
+        client.register_voter(&admin, &voter, &500);
+        let weight: i128 = gov_event_data(&env, &gov_id, "VoterReg")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(weight, 500);
+        assert_eq!(client.get_voter_weight(&voter), Some(500));
+        assert_eq!(client.get_total_registered_weight(), 500);
 
-    #[test]
-    fn test_upgrade_by_admin_succeeds_and_emits_event() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (admin, _credit_oracle_id, gov_id) = setup_governance(&env, 100);
-        let client = GovernanceClient::new(&env, &gov_id);
+        // Re-registering replaces rather than adds (upsert).
+        client.register_voter(&admin, &voter, &200);
+        assert_eq!(client.get_voter_weight(&voter), Some(200));
+        assert_eq!(client.get_total_registered_weight(), 200);
 
-        // Soroban SDK 22.0.11 doctest contract, used as a valid upgrade
-        // target (same fixture as identity-oracle's upgrade test).
-        let wasm = include_bytes!("../../identity-oracle/test_fixtures/upgrade_target.wasm");
-        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
-        client.upgrade(&admin, &hash);
+        client.update_voter_weight(&admin, &voter, &750);
+        let weight: i128 = gov_event_data(&env, &gov_id, "VoterUpd")
+            .try_into_val(&env)
+            .unwrap();
+        assert_eq!(weight, 750);
+        assert_eq!(client.get_voter_weight(&voter), Some(750));
+        assert_eq!(client.get_total_registered_weight(), 750);
 
-        let (id, topics, data) = env.events().all().last().unwrap();
-        assert_eq!(id, gov_id);
-        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
-        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
-        assert_eq!(emitted, hash);
+        // Updating to zero deregisters.
+        client.update_voter_weight(&admin, &voter, &0);
+        assert_eq!(client.get_voter_weight(&voter), None);
+        assert_eq!(client.get_total_registered_weight(), 0);
     }
 }

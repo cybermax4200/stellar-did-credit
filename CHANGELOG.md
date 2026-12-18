@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `credit-oracle`: `batch_update_tx_stats` now emits one `TxStatsUpdated` event per entry (same topic/payload as `update_tx_stats`), and `batch_record_repayments` now emits `RepaymentRecorded` per entry with the same topic/payload as `record_repayment` instead of the legacy `Repay` event (**breaking** for indexers parsing `Repay`). `set_dispute_bond`, `set_dispute_bond_token`, and `upgrade` now emit `DisputeBondSet`, `DisputeBondTokenSet`, and `Upgrade` events respectively; see `docs/event-indexing.md` (#1328)
 - `identity-oracle`: `has_credential_type(subject, cred_type) -> bool`, `true` iff the subject has at least one active (non-revoked, including via the linked revocation registry) credential of that type; `false` for none, all revoked, or a deactivated identity (#1170)
 - `revocation-registry`: `unpause(admin)` now takes the admin address (matching credit-oracle), requires that address to be the stored admin and to authorize (a multi-signature admin account is enforced by Soroban), and returns the new `NotPaused` error (code 11) instead of silently succeeding when the contract is not paused. **Breaking:** callers must pass the admin address; the SDK's `unpauseRevocationRegistry` does so, and its error map gains codes 9-11 (#1172)
 - `credit-oracle`: `is_score_expired(subject, max_age_seconds) -> bool`, `true` if the subject has no score or the score is strictly older than `max_age_seconds` (a score exactly that old is still fresh) (#1175)

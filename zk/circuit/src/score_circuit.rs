@@ -14,7 +14,8 @@ use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisE
 
 use crate::commitment::{poseidon_commit, poseidon_commit_gadget, COMMIT_FIELDS, COMMIT_INPUTS};
 use crate::range::{
-    boolean_to_fp, enforce_u32_gt_fp, enforce_u32_lt_fp, uint32_to_fp, uint64_to_fp,
+    boolean_to_fp, enforce_fp_less_than, enforce_min_u32, enforce_u32_gt_fp, enforce_u32_gte,
+    enforce_u32_less_than, enforce_u32_lt_fp, uint32_to_fp, uint64_to_fp,
 };
 
 /// Domain separator for the circuit (binds to scoring-spec revision).
@@ -75,6 +76,9 @@ pub struct ScoreWitness {
     pub repayment_rate_score: u32,
     pub repayment_volume_score: u32,
     pub repay_score: u32,
+    /// Remainder of `(repayment_rate_score + repayment_volume_score) / 2`
+    /// (0 or 1); constrained boolean in Constraint 8.
+    pub repay_rem: u32,
     pub composite: u32,
     // Integer-division quotients (witness-provided, constrained by the circuit)
     pub q_volume: u32,
@@ -113,6 +117,7 @@ impl Default for ScoreWitness {
             repayment_rate_score: 0,
             repayment_volume_score: 0,
             repay_score: 0,
+            repay_rem: 0,
             composite: 0,
             q_volume: 0,
             q_cp: 0,
@@ -196,8 +201,9 @@ impl ScoreWitness {
         };
         let q_rv = q(inputs.total_repaid, 100_000_000)?;
         let repayment_volume_score = q_rv.min(100);
-        let repay_score =
-            to_u32((repayment_rate_score as u64 + repayment_volume_score as u64) / 2)?;
+        let repay_sum = repayment_rate_score as u64 + repayment_volume_score as u64;
+        let repay_score = to_u32(repay_sum / 2)?;
+        let repay_rem = to_u32(repay_sum % 2)?;
 
         let composite = to_u32(
             (vc_score as u64 * inputs.vc_weight as u64
@@ -231,6 +237,7 @@ impl ScoreWitness {
             repayment_rate_score,
             repayment_volume_score,
             repay_score,
+            repay_rem,
             composite,
             q_volume,
             q_cp,
@@ -395,6 +402,7 @@ fn enforce_score_record(
     })?;
     let repay_score =
         UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.repay_score).unwrap_or(0)))?;
+    let repay_rem = UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.repay_rem).unwrap_or(0)))?;
     let composite = UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.composite).unwrap_or(0)))?;
 
     // Integer-division quotients
@@ -407,20 +415,12 @@ fn enforce_score_record(
     })?;
 
     // ---- Constraint 2: vc_score == min(vc_points, 100) ----
-    // vc_score <= 100 (range check, 7 bits since 100 < 2^7 = 128)
-    let vc_score_bits = vc_score.to_bits_le();
-    for b in vc_score_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // vc_score <= vc_points
-    // (vc_score - vc_points) * (vc_score - 100) == 0
-    let vc_score_fp = uint32_to_fp(&vc_score);
+    // Selector gadget (issue #1351): the old
+    // `(vc_score - vc_points) * (vc_score - 100) == 0` let a prover claim
+    // vc_score == 100 with vc_points == 0.
     let vc_points_fp = uint32_to_fp(&vc_points);
-    let hundred = FpVar::constant(Fr::from(100u32));
-    let diff1 = vc_score_fp.clone() - vc_points_fp;
-    let diff2 = vc_score_fp.clone() - hundred;
-    let product = diff1 * diff2;
-    product.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
+    enforce_min_u32(cs.clone(), &vc_points_fp, 100, &vc_score)?;
+    let vc_score_fp = uint32_to_fp(&vc_score);
 
     // ---- Constraint 3: volume_score == min(tx_volume_30d / 100_000_000, 80) ----
     // q_volume = tx_volume_30d / 100_000_000
@@ -430,24 +430,12 @@ fn enforce_score_record(
     let q_volume_fp = uint32_to_fp(&q_volume);
     let min_volume = q_volume_fp.clone() * volume_divisor;
     let vol_diff = tx_volume_fp.clone() - min_volume;
-    // vol_diff < 100_000_000 (27 bits since 2^27 = 134,217,728 > 100,000,000)
-    let vol_diff_bits = vol_diff.to_bits_le()?;
-    for b in vol_diff_bits.iter().skip(27) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
+    // Remainder bound is exact (issue #1352): 0 <= vol_diff < 100_000_000,
+    // not merely vol_diff < 2^27.
+    enforce_fp_less_than(cs.clone(), &vol_diff, 100_000_000)?;
     // volume_score == min(q_volume, 80)
-    // volume_score <= 80 (range check, 7 bits)
-    let volume_score_bits = volume_score.to_bits_le();
-    for b in volume_score_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // (volume_score - q_volume) * (volume_score - 80) == 0
+    enforce_min_u32(cs.clone(), &q_volume_fp, 80, &volume_score)?;
     let volume_score_fp = uint32_to_fp(&volume_score);
-    let eighty = FpVar::constant(Fr::from(80u32));
-    let d1 = volume_score_fp.clone() - q_volume_fp;
-    let d2 = volume_score_fp.clone() - eighty;
-    let prod = d1 * d2;
-    prod.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
 
     // ---- Constraint 4: counterparty_bonus == min(avg_counterparties / 5, 20) ----
     // q_cp = avg_counterparties / 5
@@ -457,39 +445,16 @@ fn enforce_score_record(
     let q_cp_fp = uint32_to_fp(&q_cp);
     let min_cp = q_cp_fp.clone() * cp_divisor;
     let cp_diff = avg_cp_fp.clone() - min_cp;
-    // cp_diff < 5 (3 bits since 2^3 = 8 > 5)
-    let cp_diff_bits = cp_diff.to_bits_le()?;
-    for b in cp_diff_bits.iter().skip(3) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
+    // Exact remainder bound (issue #1352): 0 <= cp_diff < 5, not < 8.
+    enforce_fp_less_than(cs.clone(), &cp_diff, 5)?;
     // counterparty_bonus == min(q_cp, 20)
-    // counterparty_bonus <= 20 (range check, 5 bits since 20 < 2^5 = 32)
-    let cp_bonus_bits = counterparty_bonus.to_bits_le();
-    for b in cp_bonus_bits.iter().skip(5) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // (counterparty_bonus - q_cp) * (counterparty_bonus - 20) == 0
+    enforce_min_u32(cs.clone(), &q_cp_fp, 20, &counterparty_bonus)?;
     let cp_bonus_fp = uint32_to_fp(&counterparty_bonus);
-    let twenty = FpVar::constant(Fr::from(20u32));
-    let d1 = cp_bonus_fp.clone() - q_cp_fp;
-    let d2 = cp_bonus_fp.clone() - twenty;
-    let prod = d1 * d2;
-    prod.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
 
     // ---- Constraint 5: tx_score == min(volume_score + counterparty_bonus, 100) ----
-    // tx_score <= 100 (range check, 7 bits)
-    let tx_score_bits = tx_score.to_bits_le();
-    for b in tx_score_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // (tx_score - (volume_score + counterparty_bonus)) * (tx_score - 100) == 0
-    let tx_score_fp = uint32_to_fp(&tx_score);
     let sum = volume_score_fp + cp_bonus_fp;
-    let hundred2 = FpVar::constant(Fr::from(100u32));
-    let d1 = tx_score_fp.clone() - sum;
-    let d2 = tx_score_fp.clone() - hundred2;
-    let prod = d1 * d2;
-    prod.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
+    enforce_min_u32(cs.clone(), &sum, 100, &tx_score)?;
+    let tx_score_fp = uint32_to_fp(&tx_score);
 
     // ---- Constraint 6: repayment_rate_score == floor(on_time_count * 100 / total_count) ----
     // repayment_rate_score = (on_time_count * 10000 / total_count) / 100
@@ -528,30 +493,25 @@ fn enforce_score_record(
     let rv_divisor = FpVar::constant(Fr::from(100_000_000u64));
     let rv_min = q_rv_fp.clone() * rv_divisor;
     let rv_diff = total_repaid_fp - rv_min;
-    // rv_diff < 100_000_000 (27 bits)
-    let rv_diff_bits = rv_diff.to_bits_le()?;
-    for b in rv_diff_bits.iter().skip(27) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
+    // Exact remainder bound (issue #1352): 0 <= rv_diff < 100_000_000.
+    enforce_fp_less_than(cs.clone(), &rv_diff, 100_000_000)?;
     // repayment_volume_score == min(q_rv, 100)
-    // repayment_volume_score <= 100 (range check, 7 bits)
-    let rv_score_bits = repayment_volume_score.to_bits_le();
-    for b in rv_score_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // (repayment_volume_score - q_rv) * (repayment_volume_score - 100) == 0
+    enforce_min_u32(cs.clone(), &q_rv_fp, 100, &repayment_volume_score)?;
     let rv_score_fp = uint32_to_fp(&repayment_volume_score);
-    let hundred6 = FpVar::constant(Fr::from(100u32));
-    let d1 = rv_score_fp.clone() - q_rv_fp;
-    let d2 = rv_score_fp.clone() - hundred6;
-    let prod = d1 * d2;
-    prod.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
 
     // ---- Constraint 8: repay_score == (repayment_rate_score + repayment_volume_score) / 2 ----
+    // Integer division with remainder: 2 * repay_score + repay_rem ==
+    // repayment_rate_score + repayment_volume_score, with repay_rem boolean
+    // (0 or 1) so odd sums remain provable (#1353).
     let repay_score_fp = uint32_to_fp(&repay_score);
+    let repay_rem_fp = uint32_to_fp(&repay_rem);
+    // repay_rem * (1 - repay_rem) == 0
+    let one = FpVar::constant(Fr::from(1u32));
+    let rem_boolean = repay_rem_fp.clone() * (one - repay_rem_fp.clone());
+    rem_boolean.enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
     let rr_plus_rv = rr_score_fp + rv_score_fp;
     let repay_doubled = repay_score_fp.clone() * FpVar::constant(Fr::from(2u32));
-    repay_doubled.enforce_equal(&rr_plus_rv)?;
+    (repay_doubled + repay_rem_fp).enforce_equal(&rr_plus_rv)?;
 
     // ---- Constraint 9: composite == (vc_score*vc_w + tx_score*tx_w + repay_score*repay_w) / 100 ----
     let vc_weight_fp = uint32_to_fp(&vc_weight);
@@ -566,16 +526,10 @@ fn enforce_score_record(
     // composite == numerator / 100  =>  numerator == composite * 100 + r, 0 <= r < 100
     let composite_100 = composite_fp.clone() * hundred4;
     let comp_diff = numerator - composite_100;
-    // comp_diff < 100 (7 bits)
-    let comp_diff_bits = comp_diff.to_bits_le()?;
-    for b in comp_diff_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // composite <= 100 (range check, 7 bits)
-    let composite_bits = composite.to_bits_le();
-    for b in composite_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
+    // Exact remainder bound (issue #1352): 0 <= comp_diff < 100, not < 128.
+    enforce_fp_less_than(cs.clone(), &comp_diff, 100)?;
+    // composite <= 100 exactly (issue #1352), not merely composite < 128.
+    enforce_u32_less_than(&composite, 101)?;
 
     // ---- Constraint 10: score == 300 + composite * 550 / 100 ----
     // composite * 550 = (score - 300) * 100 + r, 0 <= r < 100
@@ -587,16 +541,11 @@ fn enforce_score_record(
     let score_minus_300 = score_fp.clone() - min_score;
     let score_100 = score_minus_300 * hundred5;
     let score_diff = composite_550 - score_100;
-    // score_diff < 100 (7 bits)
-    let score_diff_bits = score_diff.to_bits_le()?;
-    for b in score_diff_bits.iter().skip(7) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // score in [300, 850] (range check, 10 bits since 850 < 2^10 = 1024)
-    let score_bits = score.to_bits_le();
-    for b in score_bits.iter().skip(10) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
+    // Exact remainder bound (issue #1352): 0 <= score_diff < 100, not < 128.
+    enforce_fp_less_than(cs.clone(), &score_diff, 100)?;
+    // score in [300, 850] exactly (issue #1352), not merely score < 1024.
+    enforce_u32_gte(&score, 300)?;
+    enforce_u32_less_than(&score, 851)?;
 
     // ---- Constraint 11: Poseidon commitment ----
     // C = Poseidon(domain_tag, fields..., blinding)[1]
@@ -822,6 +771,7 @@ mod tests {
             repayment_rate_score: 50,
             repayment_volume_score: 100,
             repay_score: 75,
+            repay_rem: 0,
             composite: 67,
             q_volume: 500,
             q_cp: 2,
@@ -936,6 +886,9 @@ mod tests {
         // constraints (the Pedersen-style commitment was linear, i.e. free
         // in R1CS). The Poseidon gadget adds exactly 417 (~5.1%), giving
         // 8,652, so the budget was raised from 8,500 to 9,000 (~4% headroom).
+        // The exact min/remainder/bound gadgets (#1351, #1352) replaced
+        // full-field bit decompositions with UInt32 slack witnesses and
+        // brought the count down to 4,762; the budget is left unchanged.
         const MAX_CONSTRAINTS: usize = 9_000;
         let cs = ConstraintSystem::<Fr>::new_ref();
         valid_circuit().generate_constraints(cs.clone()).unwrap();
@@ -1172,6 +1125,392 @@ mod adversarial_tests {
         let p = threshold_inputs(&w, 600);
         assert!(threshold_satisfied(&w, &p));
         assert!(threshold_proves_and_verifies(&w, &p));
+    }
+
+    /// Issue #1353: odd `repayment_rate_score + repayment_volume_score`
+    /// (70 + 5 = 75) must be provable: repay_score is the floor (37) and
+    /// repay_rem carries the remainder (1).
+    #[test]
+    fn odd_repay_sum_proves_and_verifies() {
+        let inputs = ScoreInputs {
+            vc_points: 50,
+            tx_volume_30d: 50_000_000_000,
+            avg_counterparties: 10,
+            on_time_count: 70,
+            total_count: 100,
+            total_repaid: 500_000_000,
+            vc_weight: 40,
+            tx_weight: 30,
+            repayment_weight: 30,
+            vc_count: 10,
+            last_updated: 1_700_000_000,
+            computed_at_ledger: 1_234_567,
+            stale: false,
+            score_timestamp: 1_700_000_000,
+        };
+        let w = ScoreWitness::from_inputs(&inputs, Fr::from(42u32)).unwrap();
+        assert_eq!(w.repayment_rate_score, 70);
+        assert_eq!(w.repayment_volume_score, 5);
+        assert_eq!(w.repay_score, 37);
+        assert_eq!(w.repay_rem, 1);
+        let p = threshold_inputs(&w, 600);
+        assert!(threshold_satisfied(&w, &p), "odd repay sum must satisfy");
+        assert!(
+            threshold_proves_and_verifies(&w, &p),
+            "odd repay sum must prove and verify"
+        );
+    }
+
+    /// Issue #1353: even sums keep repay_rem == 0 (reference witness:
+    /// 50 + 100 = 150, repay_score 75).
+    #[test]
+    fn even_repay_sum_has_zero_remainder() {
+        let w = reference_witness();
+        assert_eq!(w.repayment_rate_score + w.repayment_volume_score, 150);
+        assert_eq!(w.repay_score, 75);
+        assert_eq!(w.repay_rem, 0);
+        let p = threshold_inputs(&w, 600);
+        assert!(threshold_satisfied(&w, &p));
+        assert!(threshold_proves_and_verifies(&w, &p));
+    }
+
+    /// Issue #1353: repay_rem is constrained boolean. r = 2 (with
+    /// repay_score lowered so 2*74 + 2 == 150 still holds) must be rejected
+    /// by the boolean constraint alone, and r = 1 on an even sum must be
+    /// rejected by the division equation.
+    #[test]
+    fn non_boolean_repay_remainder_is_rejected() {
+        let even = reference_witness();
+        let forged = tampered(&even, |w| {
+            w.repay_score = 74;
+            w.repay_rem = 2;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "repay_rem = 2");
+        let odd_forged = tampered(&even, |w| {
+            w.repay_rem = 1;
+        });
+        assert_rejected(
+            &odd_forged,
+            &threshold_inputs(&odd_forged, 600),
+            "repay_rem = 1 on even sum",
+        );
+    }
+
+    /// Issue #1351: every `min(a, cap)` output is bound to its input by the
+    /// selector gadget. Each forgery below keeps composite, score and the
+    /// commitment consistent with the forged intermediate, so only the
+    /// `min` constraint can reject it. The old
+    /// `(out - a) * (out - cap) == 0` encoding accepted all of them (in
+    /// particular vc_points == 0 claiming vc_score == 100, and
+    /// vc_points == 120 claiming vc_score == 120).
+    #[test]
+    fn forged_min_outputs_are_rejected() {
+        let base = ScoreInputs {
+            vc_count: 10,
+            last_updated: 1_700_000_000,
+            computed_at_ledger: 1_234_567,
+            score_timestamp: 1_700_000_000,
+            ..Default::default()
+        };
+        let derive =
+            |inputs: &ScoreInputs| ScoreWitness::from_inputs(inputs, Fr::from(42u32)).unwrap();
+
+        // vc_score: 0 points claiming the cap, composite/score forged to match.
+        let honest = derive(&ScoreInputs {
+            vc_weight: 100,
+            ..base.clone()
+        });
+        assert_eq!(
+            (honest.vc_points, honest.vc_score, honest.score),
+            (0, 0, 300)
+        );
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 299)
+        ));
+        let forged = tampered(&honest, |w| {
+            w.vc_score = 100;
+            w.composite = 100;
+            w.score = 850;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "vc 0 -> 100");
+
+        // vc_score over the cap: 120 points claiming vc_score == 120
+        // (weights 50/0/50 keep composite/score consistent: 60 / 630).
+        let honest = derive(&ScoreInputs {
+            vc_points: 120,
+            vc_weight: 50,
+            repayment_weight: 50,
+            ..base.clone()
+        });
+        assert_eq!(
+            (honest.vc_score, honest.composite, honest.score),
+            (100, 50, 575)
+        );
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 500)
+        ));
+        let forged = tampered(&honest, |w| {
+            w.vc_score = 120;
+            w.composite = 60;
+            w.score = 630;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "vc 120 -> 120");
+
+        // volume_score: no volume claiming the cap of 80.
+        let honest = derive(&ScoreInputs {
+            tx_weight: 100,
+            ..base.clone()
+        });
+        assert_eq!((honest.q_volume, honest.volume_score), (0, 0));
+        let forged = tampered(&honest, |w| {
+            w.volume_score = 80;
+            w.tx_score = 80;
+            w.composite = 80;
+            w.score = 740;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "volume 0 -> 80");
+
+        // counterparty_bonus: no counterparties claiming the cap of 20.
+        let forged = tampered(&honest, |w| {
+            w.counterparty_bonus = 20;
+            w.tx_score = 20;
+            w.composite = 20;
+            w.score = 410;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 400), "bonus 0 -> 20");
+
+        // tx_score: volume 10 + bonus 2 = 12 claiming the cap of 100.
+        let honest = derive(&ScoreInputs {
+            tx_volume_30d: 1_000_000_000,
+            avg_counterparties: 10,
+            tx_weight: 100,
+            ..base.clone()
+        });
+        assert_eq!(
+            (
+                honest.volume_score,
+                honest.counterparty_bonus,
+                honest.tx_score
+            ),
+            (10, 2, 12)
+        );
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 300)
+        ));
+        let forged = tampered(&honest, |w| {
+            w.tx_score = 100;
+            w.composite = 100;
+            w.score = 850;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "tx 12 -> 100");
+
+        // repayment_volume_score: nothing repaid claiming the cap of 100.
+        let honest = derive(&ScoreInputs {
+            repayment_weight: 100,
+            ..base.clone()
+        });
+        assert_eq!((honest.q_rv, honest.repayment_volume_score), (0, 0));
+        let forged = tampered(&honest, |w| {
+            w.repayment_volume_score = 100;
+            w.repay_score = 50;
+            w.composite = 50;
+            w.score = 575;
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 500),
+            "repay vol 0 -> 100",
+        );
+    }
+
+    /// Issue #1351: honest witnesses with every `min` input below, exactly
+    /// at, and above its cap remain satisfiable (the tx sum tops out at its
+    /// cap of 100, so above-cap is covered by the other four sites and by
+    /// the gadget unit tests).
+    #[test]
+    fn min_cap_boundaries_are_accepted() {
+        let base = ScoreInputs {
+            vc_count: 10,
+            last_updated: 1_700_000_000,
+            computed_at_ledger: 1_234_567,
+            score_timestamp: 1_700_000_000,
+            vc_weight: 40,
+            tx_weight: 30,
+            repayment_weight: 30,
+            ..Default::default()
+        };
+        let derive =
+            |inputs: &ScoreInputs| ScoreWitness::from_inputs(inputs, Fr::from(42u32)).unwrap();
+
+        // Below every cap.
+        let below = derive(&ScoreInputs {
+            vc_points: 10,
+            tx_volume_30d: 1_000_000_000,
+            avg_counterparties: 10,
+            on_time_count: 50,
+            total_count: 100,
+            total_repaid: 1_000_000_000,
+            ..base.clone()
+        });
+        assert_eq!(
+            (
+                below.vc_score,
+                below.volume_score,
+                below.counterparty_bonus,
+                below.tx_score,
+                below.repayment_volume_score
+            ),
+            (10, 10, 2, 12, 10)
+        );
+        assert!(threshold_satisfied(&below, &threshold_inputs(&below, 300)));
+
+        // Exactly at every cap: vc 100, q_volume 80, q_cp 20, tx sum 100,
+        // q_rv 100.
+        let at_cap = derive(&ScoreInputs {
+            vc_points: 100,
+            tx_volume_30d: 8_000_000_000,
+            avg_counterparties: 100,
+            on_time_count: 100,
+            total_count: 100,
+            total_repaid: 10_000_000_000,
+            ..base.clone()
+        });
+        assert_eq!(
+            (
+                at_cap.vc_score,
+                at_cap.volume_score,
+                at_cap.counterparty_bonus,
+                at_cap.tx_score,
+                at_cap.repayment_volume_score,
+                at_cap.composite,
+                at_cap.score
+            ),
+            (100, 80, 20, 100, 100, 100, 850)
+        );
+        let p = threshold_inputs(&at_cap, 600);
+        assert!(threshold_satisfied(&at_cap, &p));
+        assert!(threshold_proves_and_verifies(&at_cap, &p));
+
+        // Above every cap that can be exceeded.
+        let above = derive(&ScoreInputs {
+            vc_points: 150,
+            tx_volume_30d: 50_000_000_000,
+            avg_counterparties: 200,
+            on_time_count: 100,
+            total_count: 100,
+            total_repaid: 20_000_000_000,
+            ..base
+        });
+        assert_eq!(
+            (
+                above.vc_score,
+                above.volume_score,
+                above.counterparty_bonus,
+                above.tx_score,
+                above.repayment_volume_score,
+                above.score
+            ),
+            (100, 80, 20, 100, 100, 850)
+        );
+        assert!(threshold_satisfied(&above, &threshold_inputs(&above, 600)));
+    }
+
+    /// Issue #1352: each integer-division remainder must be strictly below
+    /// its divisor. Every case sets the remainder exactly equal to the
+    /// divisor (which the old power-of-two masks admitted: 100M < 2^27,
+    /// 5 < 8, 100 < 128) while keeping everything else consistent, so only
+    /// the exact remainder bound can reject it.
+    #[test]
+    fn remainder_equal_to_divisor_is_rejected() {
+        let honest = reference_witness();
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 600)
+        ));
+
+        // vol_diff == 100_000_000 (q_volume one too small).
+        let forged = tampered(&honest, |w| w.q_volume = 499);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "vol rem == divisor",
+        );
+
+        // cp_diff == 5 (avg_counterparties 15, q_cp still 2).
+        let forged = tampered(&honest, |w| w.avg_counterparties = 15);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "cp rem == divisor",
+        );
+
+        // rv_diff == 100_000_000 (q_rv one too small).
+        let forged = tampered(&honest, |w| w.q_rv = 199);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "rv rem == divisor",
+        );
+
+        // comp_diff == 100 (numerator 6700, composite claimed 66, score
+        // adjusted to the claimed composite).
+        let honest = witness_for_composite(67);
+        let forged = tampered(&honest, |w| {
+            w.composite = 66;
+            w.score = 663;
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "comp rem == divisor",
+        );
+
+        // score_diff == 100 (composite 66, score claimed 662 instead of 663).
+        let honest = witness_for_composite(66);
+        assert_eq!(honest.score, 663);
+        let forged = tampered(&honest, |w| w.score = 662);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "score rem == divisor",
+        );
+    }
+
+    /// Issue #1352: composite <= 100 and 300 <= score <= 850 are enforced
+    /// exactly, not as composite < 128 / score < 1024. (Composite 101 and
+    /// scores 299/851 cannot simultaneously satisfy the score equation and
+    /// its exact remainder bound, so those forgeries necessarily trip that
+    /// too; the bounds themselves are isolated in the `range` unit tests.)
+    #[test]
+    fn composite_and_score_bounds_are_exact() {
+        // composite == 101 with a consistent numerator and score equation
+        // (vc_weight 101 gives numerator 10100; score 855, remainder 50).
+        let honest = witness_for_composite(100);
+        assert_eq!((honest.composite, honest.score), (100, 850));
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 600)
+        ));
+        let forged = tampered(&honest, |w| {
+            w.vc_weight = 101;
+            w.composite = 101;
+            w.score = 855;
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "composite 101");
+
+        // score == 851 (old mask admitted up to 1023).
+        let forged = tampered(&honest, |w| w.score = 851);
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "score 851");
+
+        // score == 299 (old encoding had no lower bound at all); threshold
+        // 200 keeps `score > threshold` from masking the failure.
+        let honest = witness_for_composite(0);
+        assert_eq!(honest.score, 300);
+        let forged = tampered(&honest, |w| w.score = 299);
+        assert_rejected(&forged, &threshold_inputs(&forged, 200), "score 299");
     }
 
     /// Score of 599 when threshold is 600, with the commitment recomputed over
