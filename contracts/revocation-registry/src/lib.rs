@@ -242,6 +242,11 @@ fn record_revocation_entry(
         }
     }
 
+    env.storage().persistent().extend_ttl(
+        &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
     env.storage()
         .persistent()
         .set(&RevocationKey::Status(vc_hash.clone()), &true);

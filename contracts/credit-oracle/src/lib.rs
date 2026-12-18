@@ -685,6 +685,30 @@ fn bump_dispute_stats_ttl(env: &Env) {
         .extend_ttl(INSTANCE_BUMP_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
 }
 
+/// Extend the instance entry TTL when it falls below
+/// `INSTANCE_BUMP_THRESHOLD`, restoring it to `INSTANCE_BUMP_AMOUNT` ledgers
+/// from the current ledger. The instance entry holds `Admin`, `Config`,
+/// `IdentityOracleId`, `GovernanceId` and the other singletons, so letting it
+/// archive would brick the oracle even while persistent entries survive.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+/// Require authorization from the stored admin (matching `maintain_storage`
+/// in `identity-oracle` and `revocation-registry`). Returns
+/// `NotAuthorized` before initialization instead of panicking.
+fn require_admin(env: &Env) -> Result<Address, CreditOracleError> {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(CreditOracleError::NotAuthorized)?;
+    admin.require_auth();
+    Ok(admin)
+}
+
 /// Record a subject's first score computation in the unified counters:
 /// one subject/borrower increment plus their scored volume, in a single
 /// load/save instead of the two duplicated counter writes this replaces.
@@ -845,11 +869,23 @@ impl CreditOracle {
         save_dispute_stats(&env, &DisputeStats::default());
         // Keep the instance entry (Admin, Config, singletons) from archiving
         // after the default instance TTL window.
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "Initialized"),), admin.clone());
+        Ok(())
+    }
+
+    /// Admin-only maintenance: extend instance storage TTL so critical
+    /// configuration (`Admin`, `Config`, `IdentityOracleId`, `GovernanceId`,
+    /// protocol counters, `StorageVersion`) does not archive on an idle
+    /// contract with no dispute activity to bump it.
+    ///
+    /// Auth: admin only — verified via `require_admin`, matching
+    /// `identity-oracle` and `revocation-registry`.
+    pub fn maintain_storage(env: Env) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
+        require_admin(&env)?;
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -884,6 +920,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::ComputeCooldownLedgers, &ledgers);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "CooldownUpdated"),), ledgers);
         Ok(())
@@ -945,6 +982,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&feeder_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("FdrReg"),), feeder);
         Ok(())
     }
@@ -1036,6 +1074,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&lender_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("LndReg"),), lender);
         Ok(())
     }
@@ -1418,6 +1457,7 @@ impl CreditOracle {
         // Drop any legacy instance-storage entry for this type so the
         // instance entry stops carrying per-type weights.
         env.storage().instance().remove(&key);
+        extend_instance_ttl(&env);
         env.events()
             .publish((symbol_short!("VcWtSet"),), (type_name, weight));
         Ok(())
@@ -1483,6 +1523,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DecayFloorScore, &decay_floor_score);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("RecDecay"),),
@@ -1639,7 +1680,38 @@ impl CreditOracle {
                 soroban_sdk::vec![&env, subject.clone().into_val(&env)],
             );
             if is_deactivated {
+                // Issue #1321: overwrite any stale stored score so
+                // `get_score` reflects the drop to MIN_SCORE instead of a
+                // pre-deactivation high score, and stamp
+                // `computed_at_ledger` so the cooldown check at the top of
+                // `compute_score` applies to subsequent calls (otherwise a
+                // deactivated subject could append to `ScoreHistory` on
+                // every ledger).
+                let previous_score = env
+                    .storage()
+                    .persistent()
+                    .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
+                    .map(|prev| prev.score);
+                let score_key = DataKey::Score(subject.clone());
+                env.storage().persistent().set(
+                    &score_key,
+                    &ScoreRecord {
+                        score: MIN_SCORE,
+                        last_updated: env.ledger().timestamp(),
+                        vc_count: 0,
+                        repayment_rate: 0,
+                        tx_volume_30d: 0,
+                        previous_score,
+                        computed_at_ledger: env.ledger().sequence(),
+                        stale: false,
+                    },
+                );
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
                 append_score_history(&env, &subject, MIN_SCORE);
+                env.events()
+                    .publish((symbol_short!("Score"),), (subject.clone(), MIN_SCORE));
                 return Ok(MIN_SCORE);
             }
 
@@ -1914,6 +1986,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::PendingWeightsEffectiveLedger, &effective_ledger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtProp"),),
@@ -1957,6 +2030,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .remove(&DataKey::PendingWeightsEffectiveLedger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtApply"),),
@@ -2008,6 +2082,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::IdentityOracleId, &identity_oracle_id);
+        extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "IdentityOracleUpdated"),),
             identity_oracle_id,
@@ -3151,6 +3226,93 @@ mod tests {
             .expect("data should be (Address, u32)");
         assert_eq!(event_subject, subject, "event subject mismatch");
         assert_eq!(event_score, score, "event score mismatch");
+    }
+
+    /// Issue #1321: `compute_score` for a deactivated subject must overwrite
+    /// the stored `DataKey::Score` record with MIN_SCORE, emit the standard
+    /// `Score` event, and stamp `computed_at_ledger` so the cooldown blocks
+    /// repeat calls (and `ScoreHistory` spam) instead of leaving the stale
+    /// pre-deactivation score readable via `get_score`.
+    #[test]
+    fn test_compute_score_deactivated_subject_overwrites_stored_score() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let identity_oracle_id = env.register(identity_oracle::IdentityOracle, ());
+        let identity_client =
+            identity_oracle::IdentityOracleClient::new(&env, &identity_oracle_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        identity_client.initialize(&admin);
+        client.set_compute_cooldown_ledgers(&admin, &10);
+
+        // Give the subject a stale high score before deactivation (cached VC
+        // count path, before the identity-oracle is linked).
+        client.register_feeder(&admin, &feeder);
+        client.set_vc_count(&feeder, &subject, &5);
+        let stale_score = client.compute_score(&subject);
+        assert!(stale_score > MIN_SCORE, "expected stale score > 300");
+        assert_eq!(client.get_score(&subject).unwrap().score, stale_score);
+
+        // Link the identity-oracle and deactivate the subject.
+        client.set_identity_oracle(&admin, &identity_oracle_id);
+        identity_client.deactivate_identity(&subject);
+        assert!(identity_client.is_deactivated(&subject));
+
+        // Advance past the cooldown from the stale computation.
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 10);
+        let computed_at = env.ledger().sequence();
+        let score = client.compute_score(&subject);
+        assert_eq!(score, MIN_SCORE);
+
+        // The standard Score event must fire with (subject, MIN_SCORE).
+        let events = env.events().all();
+        let mut score_event_count = 0u32;
+        for (event_contract_id, topics, data) in events.iter() {
+            if event_contract_id != contract_id || topics.len() != 1 {
+                continue;
+            }
+            let topic_sym: Symbol = topics
+                .get(0)
+                .unwrap()
+                .try_into_val(&env)
+                .expect("topic should be a Symbol");
+            if topic_sym != symbol_short!("Score") {
+                continue;
+            }
+            let (event_subject, event_score): (Address, u32) = data
+                .try_into_val(&env)
+                .expect("data should be (Address, u32)");
+            assert_eq!(event_subject, subject);
+            assert_eq!(event_score, MIN_SCORE);
+            score_event_count += 1;
+        }
+        assert_eq!(score_event_count, 1, "expected exactly one Score event");
+
+        // get_score must now return the overwritten MIN_SCORE record.
+        let record = client
+            .get_score(&subject)
+            .expect("score record should exist after deactivated compute");
+        assert_eq!(record.score, 300);
+        assert_eq!(record.vc_count, 0);
+        assert_eq!(record.previous_score, Some(stale_score));
+        assert_eq!(record.computed_at_ledger, computed_at);
+        assert_eq!(record.last_updated, env.ledger().timestamp());
+        assert!(!record.stale);
+
+        // Cooldown applies normally: an immediate repeat call is rejected
+        // and does not append another ScoreHistory entry.
+        let history_len = client.get_score_history(&subject).len();
+        assert_eq!(
+            client.try_compute_score(&subject),
+            Err(Ok(CreditOracleError::ComputeCooldownActive))
+        );
+        assert_eq!(client.get_score_history(&subject).len(), history_len);
     }
 
     #[test]
