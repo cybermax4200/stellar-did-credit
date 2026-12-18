@@ -1,4 +1,6 @@
 #![no_std]
+#[cfg(test)]
+extern crate std;
 pub use credit_oracle_types::{
     CredentialType, CreditOracleError, IdentityOracleClient, IdentityVCRecord,
     PendingWeightsRecord, ScoringWeights,
@@ -545,6 +547,24 @@ const INSTANCE_BUMP_THRESHOLD: u32 = 5_000;
 const INSTANCE_BUMP_AMOUNT: u32 = 500_000;
 /// Maximum number of entries allowed in a single batch operation.
 pub const MAX_BATCH_SIZE: u32 = 50;
+/// Maximum number of VCs stored in a subject's `VcList` (issue #1326).
+///
+/// Mirrors the identity-oracle's per-subject VC cap
+/// (`MAX_VCS_PER_SUBJECT = 100`): without a bound, `anchor_vc` could grow
+/// the stored vector without limit and every read/scoring path that scans
+/// it would eventually exhaust gas. Anchoring a new VC beyond this cap is
+/// rejected; re-anchoring an already-listed `vc_id` stays a no-op.
+pub const MAX_VC_LIST_SIZE: u32 = 100;
+/// Maximum dispute reason length in bytes (issue #1329).
+///
+/// Mirrors the identity-oracle's 256-byte reason cap: the reason is stored
+/// verbatim in the `DisputeRecord`, so an unbounded string would let a
+/// subject bloat persistent storage at negligible cost.
+pub const MAX_REASON_LEN: u32 = 256;
+/// Maximum page size returned by `get_feeders_paginated` (issue #1327).
+pub const MAX_FEEDER_PAGE_LIMIT: u32 = 50;
+/// Maximum page size returned by `get_lenders_paginated` (issue #1327).
+pub const MAX_LENDER_PAGE_LIMIT: u32 = 50;
 /// Default dispute review timeout (≈ 10 days at 5 s/ledger).
 ///
 /// After this many ledgers a `Pending` dispute can be expired by anyone via
@@ -685,6 +705,30 @@ fn bump_dispute_stats_ttl(env: &Env) {
         .extend_ttl(INSTANCE_BUMP_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
 }
 
+/// Extend the instance entry TTL when it falls below
+/// `INSTANCE_BUMP_THRESHOLD`, restoring it to `INSTANCE_BUMP_AMOUNT` ledgers
+/// from the current ledger. The instance entry holds `Admin`, `Config`,
+/// `IdentityOracleId`, `GovernanceId` and the other singletons, so letting it
+/// archive would brick the oracle even while persistent entries survive.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+/// Require authorization from the stored admin (matching `maintain_storage`
+/// in `identity-oracle` and `revocation-registry`). Returns
+/// `NotAuthorized` before initialization instead of panicking.
+fn require_admin(env: &Env) -> Result<Address, CreditOracleError> {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(CreditOracleError::NotAuthorized)?;
+    admin.require_auth();
+    Ok(admin)
+}
+
 /// Record a subject's first score computation in the unified counters:
 /// one subject/borrower increment plus their scored volume, in a single
 /// load/save instead of the two duplicated counter writes this replaces.
@@ -767,6 +811,129 @@ fn ensure_not_paused(env: &Env) -> Result<(), CreditOracleError> {
     }
 }
 
+/// Load the stored admin address, or `NotInitialized` before `initialize`
+/// has run (issue #1329: typed error instead of an `expect` panic).
+fn load_admin(env: &Env) -> Result<Address, CreditOracleError> {
+    env.storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(CreditOracleError::NotInitialized)
+}
+
+/// Verify `admin` is the stored admin without authenticating it yet.
+///
+/// Split from [`require_admin`] for the few entrypoints that historically
+/// validated their other arguments between the admin-identity check and
+/// `require_auth()`; they call this, validate, then `admin.require_auth()`
+/// themselves so the observable error ordering is unchanged.
+fn check_admin(env: &Env, admin: &Address) -> Result<Address, CreditOracleError> {
+    let stored_admin = load_admin(env)?;
+    if admin != &stored_admin {
+        return Err(CreditOracleError::NotAuthorized);
+    }
+    Ok(stored_admin)
+}
+
+/// Canonical admin-auth pattern for entrypoints that take an explicit
+/// `admin: Address` parameter (issue #1329, mirroring the identity-oracle's
+/// `require_admin`): `NotInitialized` if no admin is stored,
+/// `NotAuthorized` if `admin` is not the stored admin, then
+/// `admin.require_auth()` so Soroban validates the invoker's signature.
+/// The mismatch check deliberately runs before `require_auth()`, exactly
+/// as the inline code this replaces did.
+fn require_admin(env: &Env, admin: &Address) -> Result<Address, CreditOracleError> {
+    let stored_admin = check_admin(env, admin)?;
+    admin.require_auth();
+    Ok(stored_admin)
+}
+
+/// Admin-auth pattern for entrypoints with no `admin` parameter: load the
+/// stored admin (`NotInitialized` if unset) and `require_auth()` on it.
+fn require_stored_admin(env: &Env) -> Result<Address, CreditOracleError> {
+    let admin = load_admin(env)?;
+    admin.require_auth();
+    Ok(admin)
+}
+
+/// Currently-active feeders: `FeedersIndex` filtered against the
+/// `TrustedFeeder` tombstone flags, in registration order. This is the
+/// single definition behind `list_feeders`, `get_feeder_count`, and
+/// `get_feeders_paginated`, so the three views can never disagree.
+fn active_feeders(env: &Env) -> Vec<Address> {
+    let feeders: Vec<Address> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::FeedersIndex)
+        .unwrap_or(Vec::new(env));
+
+    let mut active = Vec::new(env);
+    for feeder in feeders.iter() {
+        let is_trusted: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrustedFeeder(feeder.clone()))
+            .unwrap_or(false);
+        if is_trusted {
+            active.push_back(feeder);
+        }
+    }
+    active
+}
+
+/// Currently-active lenders: `LendersIndex` filtered against the
+/// `TrustedLender` tombstone flags, in registration order. Single
+/// definition behind `list_lenders`, `get_lender_count`, and
+/// `get_lenders_paginated`.
+fn active_lenders(env: &Env) -> Vec<Address> {
+    let lenders: Vec<Address> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::LendersIndex)
+        .unwrap_or(Vec::new(env));
+
+    let mut active = Vec::new(env);
+    for lender in lenders.iter() {
+        let is_trusted: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrustedLender(lender.clone()))
+            .unwrap_or(false);
+        if is_trusted {
+            active.push_back(lender);
+        }
+    }
+    active
+}
+
+/// Slice one page out of an already-filtered active list: entries
+/// `[start_index, start_index + min(limit, max_limit))`, empty when
+/// `start_index` is at or beyond the end.
+///
+/// Unlike the identity-oracle (which stores issuers in per-index entries
+/// and reads only the requested page), feeder/lender indexes here are a
+/// single append-only `Vec` with tombstone flags, so the active set must
+/// be materialised by scanning the index before slicing; pagination
+/// bounds the *returned* vector, not the scan. Filtering before slicing
+/// keeps pages, `get_*_count`, and the deprecated `list_*` views mutually
+/// consistent: concatenating all pages yields exactly `list_*`.
+fn paginate_addresses(
+    env: &Env,
+    active: &Vec<Address>,
+    start_index: u32,
+    limit: u32,
+    max_limit: u32,
+) -> Vec<Address> {
+    let bounded_limit = limit.min(max_limit);
+    let mut result = Vec::new(env);
+    if start_index < active.len() {
+        let end_index = start_index.saturating_add(bounded_limit).min(active.len());
+        for i in start_index..end_index {
+            result.push_back(active.get(i).unwrap());
+        }
+    }
+    result
+}
+
 fn increment_repayments_recorded(env: &Env, count: u64) {
     let mut counters = load_protocol_counters(env);
     counters.total_repayments_recorded = counters
@@ -845,11 +1012,23 @@ impl CreditOracle {
         save_dispute_stats(&env, &DisputeStats::default());
         // Keep the instance entry (Admin, Config, singletons) from archiving
         // after the default instance TTL window.
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "Initialized"),), admin.clone());
+        Ok(())
+    }
+
+    /// Admin-only maintenance: extend instance storage TTL so critical
+    /// configuration (`Admin`, `Config`, `IdentityOracleId`, `GovernanceId`,
+    /// protocol counters, `StorageVersion`) does not archive on an idle
+    /// contract with no dispute activity to bump it.
+    ///
+    /// Auth: admin only — verified via `require_admin`, matching
+    /// `identity-oracle` and `revocation-registry`.
+    pub fn maintain_storage(env: Env) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
+        require_admin(&env)?;
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -869,14 +1048,7 @@ impl CreditOracle {
         admin: Address,
         ledgers: u32,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
+        check_admin(&env, &admin)?;
         if ledgers == 0 || ledgers > MAX_COMPUTE_COOLDOWN_LEDGERS {
             return Err(CreditOracleError::InvalidComputeCooldown);
         }
@@ -884,6 +1056,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::ComputeCooldownLedgers, &ledgers);
+        extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "CooldownUpdated"),), ledgers);
         Ok(())
@@ -902,15 +1075,7 @@ impl CreditOracle {
         admin: Address,
         feeder: Address,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
 
         let index_key = DataKey::FeedersIndex;
         let feeders: Vec<Address> = env
@@ -945,6 +1110,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&feeder_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("FdrReg"),), feeder);
         Ok(())
     }
@@ -963,15 +1129,7 @@ impl CreditOracle {
         admin: Address,
         feeder: Address,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
 
         let feeder_key = DataKey::TrustedFeeder(feeder.clone());
         env.storage().persistent().set(&feeder_key, &false);
@@ -996,15 +1154,7 @@ impl CreditOracle {
         admin: Address,
         lender: Address,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
 
         let index_key = DataKey::LendersIndex;
         let lenders: Vec<Address> = env
@@ -1036,6 +1186,7 @@ impl CreditOracle {
         env.storage()
             .persistent()
             .extend_ttl(&lender_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        extend_instance_ttl(&env);
         env.events().publish((symbol_short!("LndReg"),), lender);
         Ok(())
     }
@@ -1054,15 +1205,7 @@ impl CreditOracle {
         admin: Address,
         lender: Address,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
 
         let lender_key = DataKey::TrustedLender(lender.clone());
         env.storage().persistent().set(&lender_key, &false);
@@ -1079,15 +1222,7 @@ impl CreditOracle {
     ///
     /// Auth: admin only.
     pub fn pause(env: Env, admin: Address) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(CreditOracleError::NotAuthorized)?;
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
         env.events().publish((symbol_short!("Paused"),), ());
         Ok(())
@@ -1097,15 +1232,7 @@ impl CreditOracle {
     ///
     /// Auth: admin only.
     pub fn unpause(env: Env, admin: Address) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(CreditOracleError::NotAuthorized)?;
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
         env.events().publish((symbol_short!("Unpaused"),), ());
         Ok(())
@@ -1135,6 +1262,9 @@ impl CreditOracle {
         if !is_trusted {
             return Err(CreditOracleError::FeederNotRegistered);
         }
+        if stats.volume_30d < 0 {
+            return Err(CreditOracleError::InvalidAmount);
+        }
         env.storage()
             .persistent()
             .set(&DataKey::TxStats(subject.clone()), &stats);
@@ -1158,7 +1288,9 @@ impl CreditOracle {
     ///
     /// Feeder authorization is checked once at the entrypoint. Enforces a maximum
     /// batch size of `MAX_BATCH_SIZE` (50 entries) and updates persistent storage
-    /// and TTL for all subjects.
+    /// and TTL for all subjects. Emits one `TxStatsUpdated` event per entry with
+    /// the same topic/payload schema as `update_tx_stats`, so indexers need only
+    /// one parser for both entrypoints.
     pub fn batch_update_tx_stats(
         env: Env,
         feeder: Address,
@@ -1177,12 +1309,31 @@ impl CreditOracle {
         if entries.len() > MAX_BATCH_SIZE {
             return Err(CreditOracleError::BatchTooLarge);
         }
+        // Validate every entry before writing any of them, so one negative
+        // volume rejects the whole batch (mirrors `batch_record_repayments`).
+        for entry in entries.iter() {
+            if entry.stats.volume_30d < 0 {
+                return Err(CreditOracleError::InvalidAmount);
+            }
+        }
         for entry in entries.iter() {
             let key = DataKey::TxStats(entry.subject.clone());
             env.storage().persistent().set(&key, &entry.stats);
             env.storage()
                 .persistent()
                 .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+            env.events().publish(
+                (
+                    Symbol::new(&env, "TxStatsUpdated"),
+                    entry.subject.clone(),
+                    feeder.clone(),
+                ),
+                (
+                    entry.stats.volume_30d,
+                    entry.stats.tx_count_30d,
+                    entry.stats.avg_counterparties,
+                ),
+            );
         }
         Ok(())
     }
@@ -1234,7 +1385,9 @@ impl CreditOracle {
     /// Record repayments for multiple subjects in one authorized invocation.
     ///
     /// Validates all amounts before writing, and enforces a maximum batch size
-    /// of `MAX_BATCH_SIZE` (50 entries).
+    /// of `MAX_BATCH_SIZE` (50 entries). Emits one `RepaymentRecorded` event per
+    /// entry with the same topic/payload schema as `record_repayment`, so
+    /// indexers need only one parser for both entrypoints.
     pub fn batch_record_repayments(
         env: Env,
         lender: Address,
@@ -1267,13 +1420,12 @@ impl CreditOracle {
         for entry in entries.iter() {
             apply_repayment(&env, &entry, current_version);
             env.events().publish(
-                (symbol_short!("Repay"),),
                 (
-                    lender.clone(),
+                    Symbol::new(&env, "RepaymentRecorded"),
                     entry.subject.clone(),
-                    entry.amount,
-                    entry.on_time,
+                    lender.clone(),
                 ),
+                (entry.amount, entry.on_time),
             );
         }
         if !entries.is_empty() {
@@ -1295,12 +1447,7 @@ impl CreditOracle {
     ///
     /// **Authentication:** only the current admin may call this function.
     pub fn migrate(env: Env, subjects: soroban_sdk::Vec<Address>) -> Result<(), CreditOracleError> {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(CreditOracleError::NotInitialized)?;
-        admin.require_auth();
+        require_stored_admin(&env)?;
 
         for i in 0..subjects.len() {
             let subject = subjects.get(i).unwrap();
@@ -1343,6 +1490,11 @@ impl CreditOracle {
     }
 
     /// Cache VC count for a subject (feeder-only)
+    ///
+    /// Deprecated: prefer configuring the identity-oracle via
+    /// `set_identity_oracle` so `compute_score` reads the live VC count
+    /// cross-contract instead of this feeder-cached value.
+    #[deprecated(note = "Use cross-contract lookup via set_identity_oracle instead")]
     pub fn set_vc_count(
         env: Env,
         feeder: Address,
@@ -1366,9 +1518,11 @@ impl CreditOracle {
                 .publish((symbol_short!("VcCntDep"),), (subject.clone(), count));
         }
 
+        let key = DataKey::VcCount(subject);
+        env.storage().persistent().set(&key, &count);
         env.storage()
             .persistent()
-            .set(&DataKey::VcCount(subject), &count);
+            .extend_ttl(&key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
         Ok(())
     }
 
@@ -1386,15 +1540,7 @@ impl CreditOracle {
         type_name: Symbol,
         weight: u32,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         let key = DataKey::VcWeight(type_name.clone());
         env.storage().persistent().set(&key, &weight);
         env.storage()
@@ -1403,6 +1549,7 @@ impl CreditOracle {
         // Drop any legacy instance-storage entry for this type so the
         // instance entry stops carrying per-type weights.
         env.storage().instance().remove(&key);
+        extend_instance_ttl(&env);
         env.events()
             .publish((symbol_short!("VcWtSet"),), (type_name, weight));
         Ok(())
@@ -1443,15 +1590,7 @@ impl CreditOracle {
         min_recency_bps: u32,
         decay_floor_score: u32,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         if min_recency_bps > BPS_DENOMINATOR || decay_floor_score > MAX_SCORE {
             return Err(CreditOracleError::InvalidRecencyConfig);
         }
@@ -1468,6 +1607,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DecayFloorScore, &decay_floor_score);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("RecDecay"),),
@@ -1492,7 +1632,9 @@ impl CreditOracle {
     /// Anchor a verifiable credential for a user with an optional type tag.
     ///
     /// The `vc_type` can later be looked up by `compute_score` to apply
-    /// per-type weights.  Duplicate `vc_id`s are silently ignored.
+    /// per-type weights.  Duplicate `vc_id`s are silently ignored (even at
+    /// the cap).  A user's list is capped at `MAX_VC_LIST_SIZE` entries;
+    /// anchoring a new `vc_id` beyond the cap is rejected.
     ///
     /// Auth: registered feeder.
     pub fn anchor_vc(
@@ -1522,6 +1664,9 @@ impl CreditOracle {
             if entry.vc_id == vc_id {
                 return Ok(());
             }
+        }
+        if list.len() >= MAX_VC_LIST_SIZE {
+            return Err(CreditOracleError::VCLimitReached);
         }
         list.push_back(VcEntry {
             vc_id,
@@ -1624,7 +1769,38 @@ impl CreditOracle {
                 soroban_sdk::vec![&env, subject.clone().into_val(&env)],
             );
             if is_deactivated {
+                // Issue #1321: overwrite any stale stored score so
+                // `get_score` reflects the drop to MIN_SCORE instead of a
+                // pre-deactivation high score, and stamp
+                // `computed_at_ledger` so the cooldown check at the top of
+                // `compute_score` applies to subsequent calls (otherwise a
+                // deactivated subject could append to `ScoreHistory` on
+                // every ledger).
+                let previous_score = env
+                    .storage()
+                    .persistent()
+                    .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
+                    .map(|prev| prev.score);
+                let score_key = DataKey::Score(subject.clone());
+                env.storage().persistent().set(
+                    &score_key,
+                    &ScoreRecord {
+                        score: MIN_SCORE,
+                        last_updated: env.ledger().timestamp(),
+                        vc_count: 0,
+                        repayment_rate: 0,
+                        tx_volume_30d: 0,
+                        previous_score,
+                        computed_at_ledger: env.ledger().sequence(),
+                        stale: false,
+                    },
+                );
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
                 append_score_history(&env, &subject, MIN_SCORE);
+                env.events()
+                    .publish((symbol_short!("Score"),), (subject.clone(), MIN_SCORE));
                 return Ok(MIN_SCORE);
             }
 
@@ -1719,52 +1895,53 @@ impl CreditOracle {
             .checked_div(repayment.total_count as u64)
             .unwrap_or(0) as u32;
 
+        // Issue #1322: always rewrite the score record and extend its
+        // persistent TTL, even when the tracked inputs are unchanged.
+        // Skipping the write left `last_updated`/`computed_at_ledger`
+        // frozen, so an expired or stale score could never become fresh
+        // again (and its storage entry could be archived) unless one of
+        // the tracked fields happened to change.
         let mut previous_score: Option<u32> = None;
-        let mut needs_write = true;
         let mut is_first_computation = true;
         if let Some(prev) = env
             .storage()
             .persistent()
             .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
         {
-            if prev.score == score
+            // Preserve the recorded previous score on an unchanged-input
+            // refresh; only a changed computation rolls it forward.
+            previous_score = if prev.score == score
                 && prev.vc_count == vc_count
                 && prev.repayment_rate == repayment_rate
                 && prev.tx_volume_30d == tx_stats.volume_30d
             {
-                needs_write = false;
-            }
-            previous_score = Some(prev.score);
+                prev.previous_score
+            } else {
+                Some(prev.score)
+            };
             is_first_computation = false;
         }
 
-        let _is_first = !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Score(subject.clone()));
-
-        if needs_write {
-            if is_first_computation {
-                record_first_score(&env, tx_stats.volume_30d);
-            }
-            let score_key = DataKey::Score(subject.clone());
-            env.storage().persistent().set(
-                &score_key,
-                &ScoreRecord {
-                    score,
-                    last_updated: env.ledger().timestamp(),
-                    vc_count,
-                    repayment_rate,
-                    tx_volume_30d: tx_stats.volume_30d,
-                    previous_score,
-                    computed_at_ledger: env.ledger().sequence(),
-                    stale: false,
-                },
-            );
-            env.storage()
-                .persistent()
-                .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        if is_first_computation {
+            record_first_score(&env, tx_stats.volume_30d);
         }
+        let score_key = DataKey::Score(subject.clone());
+        env.storage().persistent().set(
+            &score_key,
+            &ScoreRecord {
+                score,
+                last_updated: env.ledger().timestamp(),
+                vc_count,
+                repayment_rate,
+                tx_volume_30d: tx_stats.volume_30d,
+                previous_score,
+                computed_at_ledger: env.ledger().sequence(),
+                stale: false,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
 
         append_score_history(&env, &subject, score);
 
@@ -1881,17 +2058,19 @@ impl CreditOracle {
     /// Propose new scoring weights with timelock
     /// Propose new scoring weights with timelock
     pub fn propose_weights(env: Env, weights: ScoringWeights) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
         if !weights.is_valid() {
             return Err(CreditOracleError::InvalidWeights);
         }
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        stored_admin.require_auth();
+        require_stored_admin(&env)?;
 
-        let effective_ledger = env.ledger().sequence() + TIMELOCK_LEDGERS;
+        // Checked so a ledger sequence near `u32::MAX` yields a typed
+        // error instead of an overflow panic.
+        let effective_ledger = env
+            .ledger()
+            .sequence()
+            .checked_add(TIMELOCK_LEDGERS)
+            .ok_or(CreditOracleError::LedgerSequenceOverflow)?;
 
         env.storage()
             .instance()
@@ -1899,6 +2078,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::PendingWeightsEffectiveLedger, &effective_ledger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtProp"),),
@@ -1942,6 +2122,7 @@ impl CreditOracle {
         env.storage()
             .instance()
             .remove(&DataKey::PendingWeightsEffectiveLedger);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("WtApply"),),
@@ -1978,21 +2159,14 @@ impl CreditOracle {
         admin: Address,
         identity_oracle_id: Address,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         if !validate_identity_oracle_ref(&env, &identity_oracle_id) {
             return Err(CreditOracleError::InvalidIdentityOracle);
         }
         env.storage()
             .instance()
             .set(&DataKey::IdentityOracleId, &identity_oracle_id);
+        extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "IdentityOracleUpdated"),),
             identity_oracle_id,
@@ -2043,12 +2217,7 @@ impl CreditOracle {
     /// Propose a new admin for the contract (first step of two-step admin transfer).
     /// The proposed admin must call `accept_admin` to complete the transfer.
     pub fn propose_new_admin(env: Env, new_admin: Address) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        stored_admin.require_auth();
+        require_stored_admin(&env)?;
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
@@ -2064,7 +2233,7 @@ impl CreditOracle {
             .storage()
             .instance()
             .get(&DataKey::PendingAdmin)
-            .expect("no pending admin");
+            .ok_or(CreditOracleError::NoPendingAdmin)?;
         if new_admin != pending_admin {
             return Err(CreditOracleError::NotAuthorized);
         }
@@ -2088,6 +2257,9 @@ impl CreditOracle {
     }
 
     /// Upgrade the contract WASM in-place, preserving address and all stored state.
+    ///
+    /// Emits an `Upgrade` event carrying the new WASM hash, matching the
+    /// identity-oracle and revocation-registry contracts.
     pub fn upgrade(
         env: Env,
         admin: Address,
@@ -2102,7 +2274,10 @@ impl CreditOracle {
             return Err(CreditOracleError::NotAuthorized);
         }
         admin.require_auth();
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.events()
+            .publish((symbol_short!("Upgrade"),), new_wasm_hash);
         Ok(())
     }
 
@@ -2124,31 +2299,43 @@ impl CreditOracle {
         load_dispute_stats(&env)
     }
 
+    /// Returns the total number of currently registered (non-deregistered)
+    /// feeders. Consistent with `get_feeders_paginated`: concatenating all
+    /// pages yields exactly this many addresses.
+    pub fn get_feeder_count(env: Env) -> u32 {
+        active_feeders(&env).len()
+    }
+
+    /// Returns a paginated sub-slice of currently registered
+    /// (non-deregistered) feeder addresses, in registration order.
+    ///
+    /// `start_index` is the zero-based offset into the *active* feeder
+    /// list (deregistered tombstones are filtered out before slicing, so
+    /// pages never contain gaps); `limit` is capped at
+    /// `MAX_FEEDER_PAGE_LIMIT` (50). An out-of-range `start_index` returns
+    /// an empty vector.
+    pub fn get_feeders_paginated(env: Env, start_index: u32, limit: u32) -> Vec<Address> {
+        paginate_addresses(
+            &env,
+            &active_feeders(&env),
+            start_index,
+            limit,
+            MAX_FEEDER_PAGE_LIMIT,
+        )
+    }
+
     /// Returns all currently registered (non-deregistered) feeder addresses.
     ///
     /// `FeedersIndex` is append-only and holds every address ever
     /// registered, so each entry is filtered against its `TrustedFeeder`
     /// flag: only addresses whose flag is present and `true` are returned.
     /// A deregistered feeder's tombstone flag reads `false` and is excluded.
+    ///
+    /// Deprecated: the returned vector is unbounded; prefer
+    /// `get_feeders_paginated` (with `get_feeder_count`) instead.
+    #[deprecated(note = "use `get_feeders_paginated` instead")]
     pub fn list_feeders(env: Env) -> Vec<Address> {
-        let feeders: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FeedersIndex)
-            .unwrap_or(Vec::new(&env));
-
-        let mut active = Vec::new(&env);
-        for feeder in feeders.iter() {
-            let is_trusted: bool = env
-                .storage()
-                .persistent()
-                .get(&DataKey::TrustedFeeder(feeder.clone()))
-                .unwrap_or(false);
-            if is_trusted {
-                active.push_back(feeder);
-            }
-        }
-        active
+        active_feeders(&env)
     }
 
     /// Return the number of ledgers a dispute may stay `Pending` before it can
@@ -2169,14 +2356,7 @@ impl CreditOracle {
         admin: Address,
         ledgers: u32,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
+        check_admin(&env, &admin)?;
         if ledgers == 0 {
             return Err(CreditOracleError::InvalidDisputeTimeout);
         }
@@ -2204,6 +2384,7 @@ impl CreditOracle {
         subject: Address,
         input_key: Symbol,
     ) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
         let dispute_key = DataKey::Dispute(subject.clone(), input_key.clone());
         let mut record: DisputeRecord = env
             .storage()
@@ -2271,20 +2452,16 @@ impl CreditOracle {
     /// A positive amount requires `set_dispute_bond_token` to have configured a
     /// token contract first.
     ///
+    /// Emits a `DisputeBondSet` event carrying the new amount (`0` disables
+    /// bonds) so indexers can track the configuration.
+    ///
     /// Auth: admin only.
     pub fn set_dispute_bond(
         env: Env,
         admin: Address,
         amount: i128,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
+        check_admin(&env, &admin)?;
         if amount < 0 {
             return Err(CreditOracleError::InvalidDisputeBondAmount);
         }
@@ -2295,6 +2472,8 @@ impl CreditOracle {
         env.storage()
             .instance()
             .set(&DataKey::DisputeBondAmount, &amount);
+        env.events()
+            .publish((Symbol::new(&env, "DisputeBondSet"),), amount);
         Ok(())
     }
 
@@ -2312,24 +2491,21 @@ impl CreditOracle {
     /// asset. Changing the token does not affect bonds already escrowed for
     /// pending disputes, because each bond records the token it was paid in.
     ///
+    /// Emits a `DisputeBondTokenSet` event carrying the new token address so
+    /// indexers can track the configuration.
+    ///
     /// Auth: admin only.
     pub fn set_dispute_bond_token(
         env: Env,
         admin: Address,
         token: Address,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         env.storage()
             .instance()
             .set(&DataKey::DisputeBondToken, &token);
+        env.events()
+            .publish((Symbol::new(&env, "DisputeBondTokenSet"),), token);
         Ok(())
     }
 
@@ -2367,6 +2543,7 @@ impl CreditOracle {
         input_key: Symbol,
         reason: String,
     ) -> Result<(), CreditOracleError> {
+        ensure_not_paused(&env)?;
         subject.require_auth();
 
         // Validate input_key is one of the three recognised score inputs.
@@ -2375,6 +2552,10 @@ impl CreditOracle {
         let key_vc_count = Symbol::new(&env, "vc_count");
         if input_key != key_tx_stats && input_key != key_repayment && input_key != key_vc_count {
             return Err(CreditOracleError::InvalidInputKey);
+        }
+
+        if reason.len() > MAX_REASON_LEN {
+            return Err(CreditOracleError::ReasonTooLong);
         }
 
         let dispute_key = DataKey::Dispute(subject.clone(), input_key.clone());
@@ -2495,12 +2676,8 @@ impl CreditOracle {
         input_key: Symbol,
         accepted: bool,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        stored_admin.require_auth();
+        ensure_not_paused(&env)?;
+        require_stored_admin(&env)?;
 
         let dispute_key = DataKey::Dispute(subject.clone(), input_key.clone());
         let mut record: DisputeRecord = env
@@ -2605,15 +2782,7 @@ impl CreditOracle {
         recipient: Address,
         amount: i128,
     ) -> Result<(), CreditOracleError> {
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        if admin != stored_admin {
-            return Err(CreditOracleError::NotAuthorized);
-        }
-        admin.require_auth();
+        require_admin(&env, &admin)?;
         if amount <= 0 {
             return Err(CreditOracleError::ForfeitedBondAmountInvalid);
         }
@@ -2678,31 +2847,43 @@ impl CreditOracle {
         records
     }
 
+    /// Returns the total number of currently registered (non-deregistered)
+    /// lenders. Consistent with `get_lenders_paginated`: concatenating all
+    /// pages yields exactly this many addresses.
+    pub fn get_lender_count(env: Env) -> u32 {
+        active_lenders(&env).len()
+    }
+
+    /// Returns a paginated sub-slice of currently registered
+    /// (non-deregistered) lender addresses, in registration order.
+    ///
+    /// `start_index` is the zero-based offset into the *active* lender
+    /// list (deregistered tombstones are filtered out before slicing, so
+    /// pages never contain gaps); `limit` is capped at
+    /// `MAX_LENDER_PAGE_LIMIT` (50). An out-of-range `start_index` returns
+    /// an empty vector.
+    pub fn get_lenders_paginated(env: Env, start_index: u32, limit: u32) -> Vec<Address> {
+        paginate_addresses(
+            &env,
+            &active_lenders(&env),
+            start_index,
+            limit,
+            MAX_LENDER_PAGE_LIMIT,
+        )
+    }
+
     /// Returns all currently registered (non-deregistered) lender addresses.
     ///
     /// `LendersIndex` is append-only and holds every address ever
     /// registered, so each entry is filtered against its `TrustedLender`
     /// flag: only addresses whose flag is present and `true` are returned.
     /// A deregistered lender's tombstone flag reads `false` and is excluded.
+    ///
+    /// Deprecated: the returned vector is unbounded; prefer
+    /// `get_lenders_paginated` (with `get_lender_count`) instead.
+    #[deprecated(note = "use `get_lenders_paginated` instead")]
     pub fn list_lenders(env: Env) -> Vec<Address> {
-        let lenders: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::LendersIndex)
-            .unwrap_or(Vec::new(&env));
-
-        let mut active = Vec::new(&env);
-        for lender in lenders.iter() {
-            let is_trusted: bool = env
-                .storage()
-                .persistent()
-                .get(&DataKey::TrustedLender(lender.clone()))
-                .unwrap_or(false);
-            if is_trusted {
-                active.push_back(lender);
-            }
-        }
-        active
+        active_lenders(&env)
     }
 }
 
@@ -2710,12 +2891,10 @@ impl CreditOracle {
 mod prop_tests;
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    // Qualified so it does not shadow the shared `IdentityOracleClient` imported
-    // from `credit-oracle-types` at the crate root.
-    use identity_oracle::IdentityOracle;
     use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
     use soroban_sdk::token::{StellarAssetClient, TokenClient};
     use soroban_sdk::TryIntoVal;
@@ -3120,6 +3299,93 @@ mod tests {
             .expect("data should be (Address, u32)");
         assert_eq!(event_subject, subject, "event subject mismatch");
         assert_eq!(event_score, score, "event score mismatch");
+    }
+
+    /// Issue #1321: `compute_score` for a deactivated subject must overwrite
+    /// the stored `DataKey::Score` record with MIN_SCORE, emit the standard
+    /// `Score` event, and stamp `computed_at_ledger` so the cooldown blocks
+    /// repeat calls (and `ScoreHistory` spam) instead of leaving the stale
+    /// pre-deactivation score readable via `get_score`.
+    #[test]
+    fn test_compute_score_deactivated_subject_overwrites_stored_score() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let identity_oracle_id = env.register(identity_oracle::IdentityOracle, ());
+        let identity_client =
+            identity_oracle::IdentityOracleClient::new(&env, &identity_oracle_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        identity_client.initialize(&admin);
+        client.set_compute_cooldown_ledgers(&admin, &10);
+
+        // Give the subject a stale high score before deactivation (cached VC
+        // count path, before the identity-oracle is linked).
+        client.register_feeder(&admin, &feeder);
+        client.set_vc_count(&feeder, &subject, &5);
+        let stale_score = client.compute_score(&subject);
+        assert!(stale_score > MIN_SCORE, "expected stale score > 300");
+        assert_eq!(client.get_score(&subject).unwrap().score, stale_score);
+
+        // Link the identity-oracle and deactivate the subject.
+        client.set_identity_oracle(&admin, &identity_oracle_id);
+        identity_client.deactivate_identity(&subject);
+        assert!(identity_client.is_deactivated(&subject));
+
+        // Advance past the cooldown from the stale computation.
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 10);
+        let computed_at = env.ledger().sequence();
+        let score = client.compute_score(&subject);
+        assert_eq!(score, MIN_SCORE);
+
+        // The standard Score event must fire with (subject, MIN_SCORE).
+        let events = env.events().all();
+        let mut score_event_count = 0u32;
+        for (event_contract_id, topics, data) in events.iter() {
+            if event_contract_id != contract_id || topics.len() != 1 {
+                continue;
+            }
+            let topic_sym: Symbol = topics
+                .get(0)
+                .unwrap()
+                .try_into_val(&env)
+                .expect("topic should be a Symbol");
+            if topic_sym != symbol_short!("Score") {
+                continue;
+            }
+            let (event_subject, event_score): (Address, u32) = data
+                .try_into_val(&env)
+                .expect("data should be (Address, u32)");
+            assert_eq!(event_subject, subject);
+            assert_eq!(event_score, MIN_SCORE);
+            score_event_count += 1;
+        }
+        assert_eq!(score_event_count, 1, "expected exactly one Score event");
+
+        // get_score must now return the overwritten MIN_SCORE record.
+        let record = client
+            .get_score(&subject)
+            .expect("score record should exist after deactivated compute");
+        assert_eq!(record.score, 300);
+        assert_eq!(record.vc_count, 0);
+        assert_eq!(record.previous_score, Some(stale_score));
+        assert_eq!(record.computed_at_ledger, computed_at);
+        assert_eq!(record.last_updated, env.ledger().timestamp());
+        assert!(!record.stale);
+
+        // Cooldown applies normally: an immediate repeat call is rejected
+        // and does not append another ScoreHistory entry.
+        let history_len = client.get_score_history(&subject).len();
+        assert_eq!(
+            client.try_compute_score(&subject),
+            Err(Ok(CreditOracleError::ComputeCooldownActive))
+        );
+        assert_eq!(client.get_score_history(&subject).len(), history_len);
     }
 
     #[test]
@@ -3883,6 +4149,252 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_update_tx_stats_emits_tx_stats_updated_per_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        let stats1 = TxStats {
+            volume_30d: 5_000_000,
+            tx_count_30d: 42,
+            avg_counterparties: 7,
+        };
+        let stats2 = TxStats {
+            volume_30d: 9_000,
+            tx_count_30d: 3,
+            avg_counterparties: 2,
+        };
+
+        // Reference event from the single-entry entrypoint.
+        env.events().all();
+        client.update_tx_stats(&feeder, &subject1, &stats1);
+        let single_events = env.events().all();
+        assert_eq!(single_events.len(), 1, "expected exactly one event");
+        let (_, single_topics, single_data) = single_events.get(0).unwrap();
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject1.clone(),
+            stats: stats1.clone(),
+        });
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject2.clone(),
+            stats: stats2.clone(),
+        });
+        client.batch_update_tx_stats(&feeder, &entries);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2, "expected one event per batch entry");
+
+        // The first batch event must match the single-entry event exactly:
+        // same topics (name, subject, feeder) and same data payload.
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics, single_topics, "batch topics must match single");
+        let batch_data: (i128, u32, u32) = data
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        let single_payload: (i128, u32, u32) = single_data
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        assert_eq!(batch_data, single_payload, "batch data must match single");
+        assert_eq!(batch_data, (5_000_000, 42, 7));
+
+        // The second entry emits its own event with its subject and stats.
+        let (_, topics2, data2) = events.get(1).unwrap();
+        assert_eq!(topics2.len(), 3);
+        let topic_sym: Symbol = topics2
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "TxStatsUpdated"));
+        let event_subject: Address = topics2
+            .get(1)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("subject topic should be an Address");
+        assert_eq!(event_subject, subject2, "event subject mismatch");
+        let event_feeder: Address = topics2
+            .get(2)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("feeder topic should be an Address");
+        assert_eq!(event_feeder, feeder, "event feeder mismatch");
+        let payload2: (i128, u32, u32) = data2
+            .try_into_val(&env)
+            .expect("data should be (i128, u32, u32)");
+        assert_eq!(payload2, (9_000, 3, 2));
+    }
+
+    #[test]
+    fn test_batch_record_repayments_emits_repayment_recorded_per_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let lender = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_lender(&admin, &lender);
+
+        // Reference event from the single-entry entrypoint.
+        env.events().all();
+        client.record_repayment(&lender, &subject1, &1_000, &true);
+        let single_events = env.events().all();
+        assert_eq!(single_events.len(), 1, "expected exactly one event");
+        let (_, single_topics, single_data) = single_events.get(0).unwrap();
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(RepaymentEntry {
+            subject: subject1.clone(),
+            amount: 1_000,
+            on_time: true,
+        });
+        entries.push_back(RepaymentEntry {
+            subject: subject2.clone(),
+            amount: 2_500,
+            on_time: false,
+        });
+        client.batch_record_repayments(&lender, &entries);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2, "expected one event per batch entry");
+
+        // The first batch event must match the single-entry event exactly:
+        // same topics (name, subject, lender) and same data payload. In
+        // particular the legacy `Repay` topic must no longer be emitted.
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics, single_topics, "batch topics must match single");
+        let batch_data: (i128, bool) = data
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        let single_payload: (i128, bool) = single_data
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        assert_eq!(batch_data, single_payload, "batch data must match single");
+        assert_eq!(batch_data, (1_000, true));
+
+        // The second entry emits its own event with its subject and payload.
+        let (_, topics2, data2) = events.get(1).unwrap();
+        assert_eq!(topics2.len(), 3);
+        let topic_sym: Symbol = topics2
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "RepaymentRecorded"));
+        let event_subject: Address = topics2
+            .get(1)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("subject topic should be an Address");
+        assert_eq!(event_subject, subject2, "event subject mismatch");
+        let event_lender: Address = topics2
+            .get(2)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("lender topic should be an Address");
+        assert_eq!(event_lender, lender, "event lender mismatch");
+        let payload2: (i128, bool) = data2
+            .try_into_val(&env)
+            .expect("data should be (i128, bool)");
+        assert_eq!(payload2, (2_500, false));
+    }
+
+    #[test]
+    fn test_set_dispute_bond_and_token_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, CreditOracle);
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+
+        // `events().all()` only returns the last invocation's events, so
+        // capture each setter's event separately.
+        env.events().all();
+        client.set_dispute_bond_token(&admin, &token_id);
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+
+        let (event_contract_id, topics, data) = events.get(0).unwrap();
+        assert_eq!(event_contract_id, contract_id, "event contract id mismatch");
+        assert_eq!(topics.len(), 1);
+        let topic_sym: Symbol = topics
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "DisputeBondTokenSet"));
+        let event_token: Address = data
+            .try_into_val(&env)
+            .expect("data should be the token Address");
+        assert_eq!(event_token, token_id, "event token mismatch");
+
+        client.set_dispute_bond(&admin, &100);
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        let (_, topics, data) = events.get(0).unwrap();
+        assert_eq!(topics.len(), 1);
+        let topic_sym: Symbol = topics
+            .get(0)
+            .unwrap()
+            .try_into_val(&env)
+            .expect("topic should be a Symbol");
+        assert_eq!(topic_sym, Symbol::new(&env, "DisputeBondSet"));
+        let event_amount: i128 = data.try_into_val(&env).expect("data should be i128");
+        assert_eq!(event_amount, 100, "event amount mismatch");
+    }
+
+    #[test]
+    fn test_upgrade_emits_wasm_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Soroban SDK doctest contract, used as a valid upgrade target
+        // (same fixture the identity-oracle upgrade test uses).
+        let wasm = include_bytes!("../../identity-oracle/test_fixtures/upgrade_target.wasm");
+        let hash = env.deployer().upload_contract_wasm(wasm.as_slice());
+
+        env.events().all();
+        client.upgrade(&admin, &hash);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        let (id, topics, data) = events.get(0).unwrap();
+        assert_eq!(id, contract_id);
+        assert_eq!(topics, (symbol_short!("Upgrade"),).into_val(&env));
+        let emitted: BytesN<32> = data.try_into_val(&env).unwrap();
+        assert_eq!(emitted, hash);
+    }
+
+    #[test]
     fn test_list_feeders_returns_only_currently_registered() {
         let env = Env::default();
         env.mock_all_auths();
@@ -4139,7 +4651,6 @@ mod tests {
         let client = CreditOracleClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
-        let feeder = Address::generate(&env);
         client.initialize(&admin);
 
         // Proposing tx_weight = 0 to contract is rejected as InvalidWeights
@@ -4560,7 +5071,68 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_score_skips_write_when_inputs_unchanged() {
+    fn test_compute_score_refreshes_expired_score_with_unchanged_inputs() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+
+        env.ledger().set_timestamp(1_000);
+        let first_score = client.compute_score(&subject);
+        let record1 = client.get_score(&subject).unwrap();
+        assert!(!client.is_score_expired(&subject, &100));
+        assert!(!record1.stale);
+
+        // Let the score expire and go stale, and run its persistent TTL
+        // down below the extension threshold, without changing any
+        // scoring input. The instance entry (500,000 ledgers) is still
+        // alive at +450,000, as is the score entry itself.
+        env.ledger().set_timestamp(1_000 + 500);
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 450_000);
+        assert!(client.is_score_expired(&subject, &100));
+        assert!(client.get_score(&subject).unwrap().stale);
+        env.as_contract(&contract_id, || {
+            let ttl = env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Score(subject.clone()));
+            assert!(ttl < PERS_TTL_THRESHOLD, "ttl {ttl} should need extension");
+        });
+
+        // Issue #1322: recomputing with unchanged inputs must refresh
+        // freshness and TTL instead of skipping the write.
+        let refreshed_score = client.compute_score(&subject);
+        assert_eq!(refreshed_score, first_score);
+        assert!(!client.is_score_expired(&subject, &100));
+
+        let record2 = client.get_score(&subject).unwrap();
+        assert!(!record2.stale);
+        assert_eq!(record2.score, record1.score);
+        assert_eq!(record2.vc_count, record1.vc_count);
+        assert_eq!(record2.repayment_rate, record1.repayment_rate);
+        assert_eq!(record2.tx_volume_30d, record1.tx_volume_30d);
+        assert_eq!(record2.previous_score, record1.previous_score);
+        assert_eq!(record2.last_updated, 1_500);
+        assert_eq!(record2.computed_at_ledger, env.ledger().sequence());
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Score(subject.clone())),
+                PERS_TTL_EXTEND,
+                "score entry TTL must be extended on refresh",
+            );
+        });
+    }
+
+    #[test]
+    fn test_compute_score_refreshes_freshness_when_inputs_unchanged() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(CreditOracle, ());
@@ -4579,12 +5151,18 @@ mod tests {
             .set_sequence_number(env.ledger().sequence() + 1);
         env.ledger().set_timestamp(env.ledger().timestamp() + 100);
 
-        // Second computation with identical inputs â€” write is skipped
+        // Second computation with identical inputs (issue #1322): the
+        // record is still rewritten so its freshness advances.
         client.compute_score(&subject);
         let record2 = client.get_score(&subject).unwrap();
 
-        // Timestamp shouldn't change because write was skipped
-        assert_eq!(record1.last_updated, record2.last_updated);
+        assert_eq!(record2.score, record1.score);
+        assert_eq!(record2.vc_count, record1.vc_count);
+        assert_eq!(record2.repayment_rate, record1.repayment_rate);
+        assert_eq!(record2.tx_volume_30d, record1.tx_volume_30d);
+        assert_eq!(record2.previous_score, record1.previous_score);
+        assert_eq!(record2.last_updated, record1.last_updated + 100);
+        assert_eq!(record2.computed_at_ledger, record1.computed_at_ledger + 1);
 
         // Change an input (anchor a VC)
         let feeder = Address::generate(&env);
@@ -4604,6 +5182,7 @@ mod tests {
         // Write occurred, so timestamp is updated
         assert!(record3.last_updated > record2.last_updated);
         assert_eq!(record3.vc_count, 1);
+        assert_eq!(record3.previous_score, Some(record2.score));
     }
 
     #[test]
@@ -6000,5 +6579,475 @@ mod tests {
             // ... and so is the resulting score.
             prop_assert!(score_at(younger_anchor) >= score_at(older_anchor));
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Issues #1326 / #1327 / #1329: VC list cap, feeder/lender
+    // pagination, and typed-error / pause / validation hardening.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn test_anchor_vc_enforces_max_vc_list_size() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let user = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        // Anchoring up to the cap succeeds (distinct vc_ids).
+        for i in 0..MAX_VC_LIST_SIZE {
+            client.anchor_vc(
+                &feeder,
+                &user,
+                &BytesN::from_array(&env, &[i as u8; 32]),
+                &None,
+            );
+        }
+        assert_eq!(client.get_vc_list(&user).len(), MAX_VC_LIST_SIZE);
+
+        // Re-anchoring an already-listed vc_id stays a no-op at the cap.
+        assert!(client
+            .try_anchor_vc(&feeder, &user, &BytesN::from_array(&env, &[0u8; 32]), &None)
+            .is_ok());
+        assert_eq!(client.get_vc_list(&user).len(), MAX_VC_LIST_SIZE);
+
+        // A new vc_id beyond the cap is rejected and not stored.
+        assert_eq!(
+            client.try_anchor_vc(
+                &feeder,
+                &user,
+                &BytesN::from_array(&env, &[200u8; 32]),
+                &None
+            ),
+            Err(Ok(CreditOracleError::VCLimitReached))
+        );
+        assert_eq!(client.get_vc_list(&user).len(), MAX_VC_LIST_SIZE);
+    }
+
+    #[test]
+    fn test_set_vc_count_extends_persistent_ttl() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        client.set_vc_count(&feeder, &subject, &5);
+
+        env.as_contract(&contract_id, || {
+            let key = DataKey::VcCount(subject.clone());
+            assert_eq!(env.storage().persistent().get::<_, u32>(&key), Some(5));
+            assert_eq!(
+                env.storage().persistent().get_ttl(&key),
+                PERS_TTL_EXTEND,
+                "VcCount entry must carry the extended TTL",
+            );
+        });
+    }
+
+    #[test]
+    fn test_get_feeders_paginated_and_count() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Empty: count 0 and every page empty, including out-of-range.
+        assert_eq!(client.get_feeder_count(), 0);
+        assert_eq!(client.get_feeders_paginated(&0, &10), Vec::new(&env));
+        assert_eq!(client.get_feeders_paginated(&5, &10), Vec::new(&env));
+
+        let mut feeders = Vec::new(&env);
+        for _ in 0..5 {
+            let feeder = Address::generate(&env);
+            client.register_feeder(&admin, &feeder);
+            feeders.push_back(feeder);
+        }
+        assert_eq!(client.get_feeder_count(), 5);
+        assert_eq!(
+            client.get_feeders_paginated(&0, &2),
+            Vec::from_array(&env, [feeders.get(0).unwrap(), feeders.get(1).unwrap()])
+        );
+        assert_eq!(
+            client.get_feeders_paginated(&2, &2),
+            Vec::from_array(&env, [feeders.get(2).unwrap(), feeders.get(3).unwrap()])
+        );
+        // Partial final page, exact-end offset, out-of-range offset, and
+        // zero limit.
+        assert_eq!(
+            client.get_feeders_paginated(&4, &2),
+            Vec::from_array(&env, [feeders.get(4).unwrap()])
+        );
+        assert_eq!(client.get_feeders_paginated(&5, &2), Vec::new(&env));
+        assert_eq!(client.get_feeders_paginated(&100, &10), Vec::new(&env));
+        assert_eq!(client.get_feeders_paginated(&0, &0), Vec::new(&env));
+
+        // Deregistered tombstones are filtered before slicing: the count
+        // drops and later feeders shift into the vacated page positions,
+        // matching `list_feeders` exactly.
+        client.deregister_feeder(&admin, &feeders.get(1).unwrap());
+        assert_eq!(client.get_feeder_count(), 4);
+        assert_eq!(client.get_feeders_paginated(&0, &10), client.list_feeders());
+        assert_eq!(
+            client.get_feeders_paginated(&1, &2),
+            Vec::from_array(&env, [feeders.get(2).unwrap(), feeders.get(3).unwrap()])
+        );
+    }
+
+    #[test]
+    fn test_get_lenders_paginated_and_count() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        assert_eq!(client.get_lender_count(), 0);
+        assert_eq!(client.get_lenders_paginated(&0, &10), Vec::new(&env));
+        assert_eq!(client.get_lenders_paginated(&5, &10), Vec::new(&env));
+
+        let mut lenders = Vec::new(&env);
+        for _ in 0..3 {
+            let lender = Address::generate(&env);
+            client.register_lender(&admin, &lender);
+            lenders.push_back(lender);
+        }
+        assert_eq!(client.get_lender_count(), 3);
+        assert_eq!(
+            client.get_lenders_paginated(&0, &2),
+            Vec::from_array(&env, [lenders.get(0).unwrap(), lenders.get(1).unwrap()])
+        );
+        // Partial final page and out-of-range offset.
+        assert_eq!(
+            client.get_lenders_paginated(&2, &2),
+            Vec::from_array(&env, [lenders.get(2).unwrap()])
+        );
+        assert_eq!(client.get_lenders_paginated(&3, &2), Vec::new(&env));
+        assert_eq!(client.get_lenders_paginated(&100, &10), Vec::new(&env));
+
+        client.deregister_lender(&admin, &lenders.get(0).unwrap());
+        assert_eq!(client.get_lender_count(), 2);
+        assert_eq!(client.get_lenders_paginated(&0, &10), client.list_lenders());
+        assert_eq!(
+            client.get_lenders_paginated(&0, &1),
+            Vec::from_array(&env, [lenders.get(1).unwrap()])
+        );
+    }
+
+    #[test]
+    fn test_get_feeders_and_lenders_paginated_cap_limit_at_50() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Seed 55 active feeders and lenders directly in storage (the
+        // append-only index plus trusted flags, exactly as registration
+        // would leave them) instead of 110 register calls.
+        let mut feeders = Vec::new(&env);
+        let mut lenders = Vec::new(&env);
+        for _ in 0..55 {
+            feeders.push_back(Address::generate(&env));
+            lenders.push_back(Address::generate(&env));
+        }
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::FeedersIndex, &feeders);
+            for feeder in feeders.iter() {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::TrustedFeeder(feeder), &true);
+            }
+            env.storage()
+                .persistent()
+                .set(&DataKey::LendersIndex, &lenders);
+            for lender in lenders.iter() {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::TrustedLender(lender), &true);
+            }
+        });
+
+        assert_eq!(client.get_feeder_count(), 55);
+        let feeder_page = client.get_feeders_paginated(&0, &100);
+        assert_eq!(feeder_page.len(), MAX_FEEDER_PAGE_LIMIT);
+        assert_eq!(feeder_page.get(0).unwrap(), feeders.get(0).unwrap());
+        assert_eq!(client.get_feeders_paginated(&50, &100).len(), 5);
+
+        assert_eq!(client.get_lender_count(), 55);
+        let lender_page = client.get_lenders_paginated(&0, &100);
+        assert_eq!(lender_page.len(), MAX_LENDER_PAGE_LIMIT);
+        assert_eq!(lender_page.get(0).unwrap(), lenders.get(0).unwrap());
+        assert_eq!(client.get_lenders_paginated(&50, &100).len(), 5);
+    }
+
+    #[test]
+    fn test_flag_score_input_rejects_oversized_reason() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+
+        // Exactly at the cap is accepted.
+        let max_reason = "r".repeat(MAX_REASON_LEN as usize);
+        let reason = String::from_str(&env, &max_reason);
+        client.flag_score_input(&subject, &Symbol::new(&env, "tx_stats"), &reason);
+
+        // One byte over the cap is rejected and records no dispute.
+        let oversized = "r".repeat((MAX_REASON_LEN + 1) as usize);
+        let reason = String::from_str(&env, &oversized);
+        let input_key = Symbol::new(&env, "repayment");
+        assert_eq!(
+            client.try_flag_score_input(&subject, &input_key, &reason),
+            Err(Ok(CreditOracleError::ReasonTooLong))
+        );
+        assert!(client.get_dispute(&subject, &input_key).is_none());
+    }
+
+    #[test]
+    fn test_update_tx_stats_rejects_negative_volume() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        let stats = TxStats {
+            volume_30d: -1,
+            tx_count_30d: 1,
+            avg_counterparties: 1,
+        };
+        assert_eq!(
+            client.try_update_tx_stats(&feeder, &subject, &stats),
+            Err(Ok(CreditOracleError::InvalidAmount))
+        );
+        let stored: Option<TxStats> = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TxStats(subject.clone()))
+        });
+        assert_eq!(stored, None);
+
+        // Zero volume is the accepted boundary.
+        let stats = TxStats {
+            volume_30d: 0,
+            tx_count_30d: 0,
+            avg_counterparties: 0,
+        };
+        assert!(client
+            .try_update_tx_stats(&feeder, &subject, &stats)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_batch_update_tx_stats_rejects_negative_volume_atomically() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject1 = Address::generate(&env);
+        let subject2 = Address::generate(&env);
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+
+        let mut entries = Vec::new(&env);
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject1.clone(),
+            stats: TxStats {
+                volume_30d: 10_000,
+                tx_count_30d: 1,
+                avg_counterparties: 1,
+            },
+        });
+        entries.push_back(SubjectTxStatsEntry {
+            subject: subject2.clone(),
+            stats: TxStats {
+                volume_30d: -5,
+                tx_count_30d: 1,
+                avg_counterparties: 1,
+            },
+        });
+
+        assert_eq!(
+            client.try_batch_update_tx_stats(&feeder, &entries),
+            Err(Ok(CreditOracleError::InvalidAmount))
+        );
+        // The whole batch is rejected: even the valid first entry is not
+        // stored.
+        for subject in [subject1, subject2] {
+            let stored: Option<TxStats> = env.as_contract(&contract_id, || {
+                env.storage()
+                    .persistent()
+                    .get(&DataKey::TxStats(subject.clone()))
+            });
+            assert_eq!(stored, None);
+        }
+    }
+
+    #[test]
+    fn test_paused_propose_weights_and_flag_score_input_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.pause(&admin);
+
+        assert_eq!(
+            client.try_propose_weights(&ScoringWeights {
+                vc_weight: 40,
+                tx_weight: 30,
+                repayment_weight: 30,
+            }),
+            Err(Ok(CreditOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_flag_score_input(
+                &subject,
+                &Symbol::new(&env, "tx_stats"),
+                &String::from_str(&env, "Volume is wrong"),
+            ),
+            Err(Ok(CreditOracleError::ContractPaused))
+        );
+
+        // Unpausing restores both paths.
+        client.unpause(&admin);
+        client.flag_score_input(
+            &subject,
+            &Symbol::new(&env, "tx_stats"),
+            &String::from_str(&env, "Volume is wrong"),
+        );
+    }
+
+    #[test]
+    fn test_paused_resolve_and_expire_dispute_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        client.set_dispute_timeout_ledgers(&admin, &5);
+
+        let input_key = Symbol::new(&env, "tx_stats");
+        let created = env.ledger().sequence();
+        client.flag_score_input(
+            &subject,
+            &input_key,
+            &String::from_str(&env, "Volume is wrong"),
+        );
+        // Move past the dispute timeout so expiry would otherwise succeed.
+        env.ledger().set_sequence_number(created + 5);
+
+        client.pause(&admin);
+        assert_eq!(
+            client.try_resolve_dispute(&subject, &input_key, &true),
+            Err(Ok(CreditOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_expire_dispute(&subject, &input_key),
+            Err(Ok(CreditOracleError::ContractPaused))
+        );
+        assert_eq!(
+            client.get_dispute(&subject, &input_key).unwrap().status,
+            DisputeStatus::Pending
+        );
+
+        client.unpause(&admin);
+        client.expire_dispute(&subject, &input_key);
+        assert_eq!(
+            client.get_dispute(&subject, &input_key).unwrap().status,
+            DisputeStatus::Expired
+        );
+    }
+
+    #[test]
+    fn test_accept_admin_without_pending_admin_returns_no_pending_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let new_admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        assert_eq!(
+            client.try_accept_admin(&new_admin),
+            Err(Ok(CreditOracleError::NoPendingAdmin))
+        );
+        assert_eq!(client.get_admin(), Some(admin));
+    }
+
+    #[test]
+    fn test_admin_fns_before_initialize_return_not_initialized() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        // Deliberately no `initialize` call.
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+
+        assert_eq!(
+            client.try_register_feeder(&admin, &feeder),
+            Err(Ok(CreditOracleError::NotInitialized))
+        );
+        assert_eq!(
+            client.try_pause(&admin),
+            Err(Ok(CreditOracleError::NotInitialized))
+        );
+        assert_eq!(
+            client.try_propose_weights(&ScoringWeights {
+                vc_weight: 40,
+                tx_weight: 30,
+                repayment_weight: 30,
+            }),
+            Err(Ok(CreditOracleError::NotInitialized))
+        );
+        assert_eq!(
+            client.try_resolve_dispute(&subject, &Symbol::new(&env, "tx_stats"), &true),
+            Err(Ok(CreditOracleError::NotInitialized))
+        );
     }
 }

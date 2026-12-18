@@ -102,12 +102,12 @@ pub enum CreditOracleError {
     ForfeitedBondAmountInvalid = 24,
     /// Requested amount exceeds the forfeited balance for the token.
     ForfeitedBondsInsufficient = 25,
-    /// A cross-contract invocation failed for a reason other than a typed
-    /// `CreditOracleError` returned by the credit-oracle (for example, the
-    /// target aborted or is not a credit-oracle contract). Kept distinct so
-    /// such failures are never masked as a specific contract error such as
-    /// `NoPendingWeights`.
-    InvocationFailed = 26,
+    /// The subject's anchored VC list has reached the maximum size allowed.
+    VCLimitReached = 26,
+    /// The dispute reason exceeds the maximum allowed length.
+    ReasonTooLong = 27,
+    /// Computing a future ledger sequence would overflow `u32`.
+    LedgerSequenceOverflow = 28,
 }
 
 /// Weights used in credit score calculation.

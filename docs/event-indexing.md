@@ -158,16 +158,37 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 
 - **Topic:** `[Symbol("RepaymentRecorded"), subject: Address, lender: Address]`
 - **Data:** `(amount: i128, on_time: bool)`
-- **Emitted When:** A trusted lender records a single repayment for a subject via `record_repayment`.
+- **Emitted When:** A trusted lender records a repayment for a subject via `record_repayment`, or once per entry when recording a batch via `batch_record_repayments`. Both entrypoints emit the identical topic/payload schema, so indexers need only one parser.
 - **feeder Action:** Update the off-chain repayment history for `subject` using `amount` and `on_time`, then recompute or refresh the repayment-rate input before the next score computation.
-- **Note:** `batch_record_repayments` emits one legacy `Repay` event per entry with topic `[Symbol("Repay")]` and data `(lender: Address, subject: Address, amount: i128, on_time: bool)`.
+- **Note:** Earlier versions of `batch_record_repayments` emitted a legacy `Repay` event (topic `[Symbol("Repay")]`, data `(lender, subject, amount, on_time)`); that event is no longer emitted.
 
 #### TxStatsUpdated
 
 - **Topic:** `[Symbol("TxStatsUpdated"), subject: Address, feeder: Address]`
 - **Data:** `(volume_30d: i128, tx_count_30d: u32, avg_counterparties: u32)`
-- **Emitted When:** A trusted feeder pushes 30-day transaction statistics for a subject via `update_tx_stats`.
+- **Emitted When:** A trusted feeder pushes 30-day transaction statistics for a subject via `update_tx_stats`, or once per entry when pushing a batch via `batch_update_tx_stats`. Both entrypoints emit the identical topic/payload schema.
 - **feeder Action:** None required (the event is the write acknowledgement). Indexers and dashboards can cache the new `volume_30d`, `tx_count_30d`, and `avg_counterparties` values directly from the payload.
+
+#### DisputeBondSet
+
+- **Topic:** `[Symbol("DisputeBondSet")]`
+- **Data:** `amount: i128`
+- **Emitted When:** The admin sets the dispute bond amount via `set_dispute_bond`. `0` means dispute bonds are disabled.
+- **feeder Action:** None (configuration tracking). Update the cached bond amount subjects must escrow to file a dispute.
+
+#### DisputeBondTokenSet
+
+- **Topic:** `[Symbol("DisputeBondTokenSet")]`
+- **Data:** `token: Address`
+- **Emitted When:** The admin configures the SEP-41 token contract used to collect dispute bonds via `set_dispute_bond_token`.
+- **feeder Action:** None (configuration tracking). Update the cached bond token address.
+
+#### Upgrade
+
+- **Topic:** `[Symbol("Upgrade")]`
+- **Data:** `new_wasm_hash: BytesN<32>`
+- **Emitted When:** The admin successfully upgrades the credit-oracle contract WASM via `upgrade` (same schema as the identity-oracle and revocation-registry `Upgrade` events).
+- **feeder Action:** None (lifecycle tracking). Re-check the event catalog for the new contract version before consuming further events.
 
 #### FdrReg / FdrDeReg
 
