@@ -503,6 +503,74 @@ mod tests {
         assert_eq!(credit.compute_score(&subject), 300);
     }
 
+    /// Issue #1323: on a healthy deployment with no disputes, nothing bumped
+    /// the credit-oracle instance TTL after `initialize`, so the whole
+    /// instance (Admin, Config, IdentityOracleId, GovernanceId, counters,
+    /// StorageVersion) could archive ~29 days in. `maintain_storage` must
+    /// restore the instance TTL once it drops below the bump threshold, and
+    /// the contract must still answer well past the original expiry ledger.
+    #[test]
+    fn test_credit_oracle_maintain_storage_extends_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(CreditOracle, ());
+        let credit = CreditOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        credit.initialize(&admin);
+
+        // Idle until the remaining instance TTL is below the 5_000-ledger
+        // bump threshold (500_000 - 496_000 = 4_000 remaining).
+        advance(&env, INSTANCE_BUMP_AMOUNT - 4_000);
+        env.as_contract(&id, || {
+            assert_eq!(env.storage().instance().get_ttl(), 4_000);
+        });
+
+        credit.maintain_storage();
+        env.as_contract(&id, || {
+            assert_eq!(
+                env.storage().instance().get_ttl(),
+                INSTANCE_BUMP_AMOUNT,
+                "maintain_storage should restore the instance TTL",
+            );
+        });
+
+        // Past the ledger where the instance would have archived without
+        // maintenance (500_000), the oracle still answers.
+        advance(&env, INSTANCE_BUMP_AMOUNT - 1);
+        assert_eq!(credit.compute_score(&subject), 300);
+        assert_eq!(credit.get_admin(), Some(admin));
+    }
+
+    /// Issue #1323: admin/governance mutators extend the instance TTL too,
+    /// so routine admin activity (here `register_feeder`) keeps an otherwise
+    /// idle oracle from archiving without a separate maintenance call.
+    #[test]
+    fn test_credit_oracle_admin_mutator_extends_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(CreditOracle, ());
+        let credit = CreditOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        credit.initialize(&admin);
+
+        advance(&env, INSTANCE_BUMP_AMOUNT - 4_000);
+        credit.register_feeder(&admin, &feeder);
+        env.as_contract(&id, || {
+            assert_eq!(
+                env.storage().instance().get_ttl(),
+                INSTANCE_BUMP_AMOUNT,
+                "register_feeder should restore the instance TTL",
+            );
+        });
+
+        advance(&env, INSTANCE_BUMP_AMOUNT - 1);
+        assert_eq!(credit.get_admin(), Some(admin));
+    }
+
     /// Counterpart to the test above: identity-oracle also bumps its instance
     /// TTL (INSTANCE_BUMP_AMOUNT = 500_000) on admin calls, so it survives the
     /// same jump. The two tests together isolate the instance bump rather than
