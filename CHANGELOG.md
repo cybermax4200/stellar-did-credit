@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `governance`: checked/saturating arithmetic in `execute`, `create_proposal`, and voter weight updates (`VoteTallyOverflow`/`InvalidVotingPeriod` instead of panics) (#1346); `get_available_vote_weight` clamps at zero and relative quorum uses ceiling division, rejecting zero registered weight with `InvalidQuorum` (#1347)
+- `credit-oracle-types`: `ScoringWeights::is_valid` uses checked addition so overflow inputs return `false` instead of panicking, and `CreditOracleClient::apply_weights` preserves typed errors instead of masking unknown failures as `NoPendingWeights` (#1350)
+
 - `identity-oracle`: reject issuer registration, deregistration, migration, and identity reactivation while paused, and require issuers to be registered before adding delegates (#1336)
 
 - `governance`: prevent proposal execution while credit-oracle weights are under an active timelock; allow execution after the timelock expires (#1169)

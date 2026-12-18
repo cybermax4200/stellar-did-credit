@@ -128,7 +128,11 @@ impl ScoringWeights {
         self.vc_weight >= MIN_COMPONENT_WEIGHT
             && self.tx_weight >= MIN_COMPONENT_WEIGHT
             && self.repayment_weight >= MIN_COMPONENT_WEIGHT
-            && (self.vc_weight + self.tx_weight + self.repayment_weight == 100)
+            && self
+                .vc_weight
+                .checked_add(self.tx_weight)
+                .and_then(|sum| sum.checked_add(self.repayment_weight))
+                == Some(100)
     }
 }
 
@@ -172,14 +176,15 @@ impl CreditOracleClient {
             soroban_sdk::vec![env],
         ) {
             Ok(Ok(())) => Ok(()),
-            // The remaining arms cover values that cannot occur in practice:
-            // the credit-oracle contract only ever returns the typed errors
-            // handled above. `Err(Ok(e))` is the typed `CreditOracleError` and
-            // is re-returned verbatim; everything else (an aborted/unknown
-            // invocation) is surfaced as a generic failure so the caller never
-            // sees a raw panic.
+            // `Err(Ok(e))` is the typed `CreditOracleError` returned by the
+            // credit-oracle (e.g. `TimelockNotExpired`, `NoPendingWeights`,
+            // `ContractPaused`) and is re-returned verbatim so callers can
+            // distinguish those cases. Everything else is an aborted/unknown
+            // invocation failure: surface it as `InvocationFailed` rather
+            // than masking it as a specific contract error the oracle never
+            // returned.
             Err(Ok(e)) => Err(e),
-            _ => Err(CreditOracleError::NoPendingWeights),
+            _ => Err(CreditOracleError::InvocationFailed),
         }
     }
 
@@ -260,5 +265,42 @@ impl IdentityOracleClient {
             &Symbol::new(env, "get_issuer_tier"),
             soroban_sdk::vec![env, issuer.clone().into_val(env)],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weights(vc_weight: u32, tx_weight: u32, repayment_weight: u32) -> ScoringWeights {
+        ScoringWeights {
+            vc_weight,
+            tx_weight,
+            repayment_weight,
+        }
+    }
+
+    #[test]
+    fn test_is_valid_accepts_weights_summing_to_100() {
+        assert!(weights(40, 30, 30).is_valid());
+        assert!(weights(10, 10, 80).is_valid());
+    }
+
+    #[test]
+    fn test_is_valid_rejects_overflow_without_panicking() {
+        // Each of these overflowed the previous unchecked `u32` addition
+        // (panicking under `overflow-checks = true`); they must simply be
+        // invalid. See issue #1350.
+        assert!(!weights(u32::MAX, 10, 10).is_valid());
+        assert!(!weights(10, u32::MAX, 10).is_valid());
+        assert!(!weights(10, 10, u32::MAX).is_valid());
+        assert!(!weights(u32::MAX, u32::MAX, u32::MAX).is_valid());
+    }
+
+    #[test]
+    fn test_is_valid_rejects_wrong_sum_and_small_components() {
+        assert!(!weights(40, 30, 29).is_valid());
+        assert!(!weights(40, 30, 31).is_valid());
+        assert!(!weights(9, 41, 50).is_valid());
     }
 }
