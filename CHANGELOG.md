@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `governance`: admin-configurable anti-spam minimums for new proposals — `set_min_voting_period`/`get_min_voting_period`, `set_min_execution_delay`/`get_min_execution_delay`, and `set_min_proposer_weight`/`get_min_proposer_weight` (all default `0`/disabled, emitting `MinVotingPeriodUpdated`/`MinExecutionDelayUpdated`/`MinProposerWeightUpdated`); `create_proposal` rejects violations with `InvalidVotingPeriod`, the new `InvalidExecutionDelay` (23), or the new `InsufficientProposerWeight` (24) (#1348)
+- `credit-oracle-types`: new `CreditOracleError::InvocationFailed` (26) for cross-contract invocation failures that are not typed credit-oracle errors; governance surfaces it as the new `GovernanceError::CreditOracleInvocationFailed` (25) (#1350)
+
 - `identity-oracle`: `has_credential_type(subject, cred_type) -> bool`, `true` iff the subject has at least one active (non-revoked, including via the linked revocation registry) credential of that type; `false` for none, all revoked, or a deactivated identity (#1170)
 - `revocation-registry`: `unpause(admin)` now takes the admin address (matching credit-oracle), requires that address to be the stored admin and to authorize (a multi-signature admin account is enforced by Soroban), and returns the new `NotPaused` error (code 11) instead of silently succeeding when the contract is not paused. **Breaking:** callers must pass the admin address; the SDK's `unpauseRevocationRegistry` does so, and its error map gains codes 9-11 (#1172)
 - `credit-oracle`: `is_score_expired(subject, max_age_seconds) -> bool`, `true` if the subject has no score or the score is strictly older than `max_age_seconds` (a score exactly that old is still fresh) (#1175)
@@ -39,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `packages/cli` (`@stellar-did-credit/cli`): new command-line interface with four commands — `anchor-did` (stores a DID document CID on-chain), `get-score` (reads a credit score with formatted table or JSON output), `verify-vc` (checks whether a VC hash is valid and non-revoked), and `compute-score` (submits a score computation transaction and returns the result). Reads contract IDs from environment variables, a `stellar-did-config.json` file, or `deployments.testnet.json`-style config. Built on `commander` with `--help` for every command (#161)
 
 ### Fixed
+
+- `governance`: checked/saturating arithmetic in `execute`, `create_proposal`, and voter weight updates (`VoteTallyOverflow`/`InvalidVotingPeriod` instead of panics) (#1346); `get_available_vote_weight` clamps at zero and relative quorum uses ceiling division, rejecting zero registered weight with `InvalidQuorum` (#1347)
+- `credit-oracle-types`: `ScoringWeights::is_valid` uses checked addition so overflow inputs return `false` instead of panicking, and `CreditOracleClient::apply_weights` preserves typed errors instead of masking unknown failures as `NoPendingWeights` (#1350)
 
 - `identity-oracle`: reject issuer registration, deregistration, migration, and identity reactivation while paused, and require issuers to be registered before adding delegates (#1336)
 

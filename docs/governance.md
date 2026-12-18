@@ -218,11 +218,14 @@ pub fn create_proposal(
 ) -> Result<u64, GovernanceError>
 ```
 
-**Auth:** `proposer.require_auth()`. The proposer does not need to be a registered voter; any signer can create a proposal.
+**Auth:** `proposer.require_auth()`. By default the proposer does not need to be a registered voter; any signer can create a proposal. The admin may configure anti-spam minimums (`set_min_voting_period`, `set_min_execution_delay`, `set_min_proposer_weight`, all default `0`/disabled, with matching getters and `MinVotingPeriodUpdated`/`MinExecutionDelayUpdated`/`MinProposerWeightUpdated` events) that new proposals must satisfy.
 
 **Errors:**
 - `InvalidWeights` if `vc_weight + tx_weight + repayment_weight != 100` or a component is below `MIN_COMPONENT_WEIGHT` (10).
-- `InvalidVotingPeriod` if `voting_period_ledgers == 0`.
+- `InvalidVotingPeriod` if `voting_period_ledgers == 0`, below the configured minimum, or so large the expiry ledger would overflow.
+- `InvalidExecutionDelay` if `execution_delay_ledgers` is below the configured minimum.
+- `InsufficientProposerWeight` if the proposer's registered weight is below the configured minimum.
+- `InvalidQuorum` if relative (percent/bps) quorum is configured but no voting weight is registered; relative quorum snapshots use ceiling division so they never round down to zero.
 - `InvalidMetadataCid` if `metadata_cid` is empty or exceeds `MAX_METADATA_CID_LEN` (128 characters).
 
 **Worked example — create a proposal shifting weights from tx to VC:**
@@ -471,7 +474,7 @@ No auth, no side effects.
 | `get_proposal` | `(env, proposal_id: u64) -> Option<GovernanceProposal>` | Full `GovernanceProposal` struct copy, or `None`. |
 | `get_voter_weight` | `(env, voter: Address) -> Option<i128>` | Registered total weight, or `None` if not registered. |
 | `get_vote_weight_used` | `(env, proposal_id: u64, voter: Address) -> i128` | Used weight on a specific proposal. 0 if never voted. |
-| `get_available_vote_weight` | `(env, proposal_id: u64, voter: Address) -> i128` | `total_weight - used_weight`. 0 if not registered (total defaults to 0). |
+| `get_available_vote_weight` | `(env, proposal_id: u64, voter: Address) -> i128` | `max(total_weight - used_weight, 0)`, clamped so post-vote weight reductions never make it negative. 0 if not registered (total defaults to 0). |
 | `list_proposals` | `(env, from_id: u64, limit: u32, include_inactive: bool) -> Vec<GovernanceProposal>` | Enumerates up to `limit` (max 20) proposals starting from `from_id`. Skips non-existent proposals and filters inactive (cancelled/executed) proposals unless `include_inactive` is true. Returns empty vector if `from_id >= NextProposalId`. |
 
 ---
