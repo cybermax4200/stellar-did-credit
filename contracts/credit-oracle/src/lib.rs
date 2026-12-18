@@ -1806,52 +1806,53 @@ impl CreditOracle {
             .checked_div(repayment.total_count as u64)
             .unwrap_or(0) as u32;
 
+        // Issue #1322: always rewrite the score record and extend its
+        // persistent TTL, even when the tracked inputs are unchanged.
+        // Skipping the write left `last_updated`/`computed_at_ledger`
+        // frozen, so an expired or stale score could never become fresh
+        // again (and its storage entry could be archived) unless one of
+        // the tracked fields happened to change.
         let mut previous_score: Option<u32> = None;
-        let mut needs_write = true;
         let mut is_first_computation = true;
         if let Some(prev) = env
             .storage()
             .persistent()
             .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
         {
-            if prev.score == score
+            // Preserve the recorded previous score on an unchanged-input
+            // refresh; only a changed computation rolls it forward.
+            previous_score = if prev.score == score
                 && prev.vc_count == vc_count
                 && prev.repayment_rate == repayment_rate
                 && prev.tx_volume_30d == tx_stats.volume_30d
             {
-                needs_write = false;
-            }
-            previous_score = Some(prev.score);
+                prev.previous_score
+            } else {
+                Some(prev.score)
+            };
             is_first_computation = false;
         }
 
-        let _is_first = !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Score(subject.clone()));
-
-        if needs_write {
-            if is_first_computation {
-                record_first_score(&env, tx_stats.volume_30d);
-            }
-            let score_key = DataKey::Score(subject.clone());
-            env.storage().persistent().set(
-                &score_key,
-                &ScoreRecord {
-                    score,
-                    last_updated: env.ledger().timestamp(),
-                    vc_count,
-                    repayment_rate,
-                    tx_volume_30d: tx_stats.volume_30d,
-                    previous_score,
-                    computed_at_ledger: env.ledger().sequence(),
-                    stale: false,
-                },
-            );
-            env.storage()
-                .persistent()
-                .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+        if is_first_computation {
+            record_first_score(&env, tx_stats.volume_30d);
         }
+        let score_key = DataKey::Score(subject.clone());
+        env.storage().persistent().set(
+            &score_key,
+            &ScoreRecord {
+                score,
+                last_updated: env.ledger().timestamp(),
+                vc_count,
+                repayment_rate,
+                tx_volume_30d: tx_stats.volume_30d,
+                previous_score,
+                computed_at_ledger: env.ledger().sequence(),
+                stale: false,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
 
         append_score_history(&env, &subject, score);
 
@@ -4999,7 +5000,68 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_score_skips_write_when_inputs_unchanged() {
+    fn test_compute_score_refreshes_expired_score_with_unchanged_inputs() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+
+        env.ledger().set_timestamp(1_000);
+        let first_score = client.compute_score(&subject);
+        let record1 = client.get_score(&subject).unwrap();
+        assert!(!client.is_score_expired(&subject, &100));
+        assert!(!record1.stale);
+
+        // Let the score expire and go stale, and run its persistent TTL
+        // down below the extension threshold, without changing any
+        // scoring input. The instance entry (500,000 ledgers) is still
+        // alive at +450,000, as is the score entry itself.
+        env.ledger().set_timestamp(1_000 + 500);
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 450_000);
+        assert!(client.is_score_expired(&subject, &100));
+        assert!(client.get_score(&subject).unwrap().stale);
+        env.as_contract(&contract_id, || {
+            let ttl = env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Score(subject.clone()));
+            assert!(ttl < PERS_TTL_THRESHOLD, "ttl {ttl} should need extension");
+        });
+
+        // Issue #1322: recomputing with unchanged inputs must refresh
+        // freshness and TTL instead of skipping the write.
+        let refreshed_score = client.compute_score(&subject);
+        assert_eq!(refreshed_score, first_score);
+        assert!(!client.is_score_expired(&subject, &100));
+
+        let record2 = client.get_score(&subject).unwrap();
+        assert!(!record2.stale);
+        assert_eq!(record2.score, record1.score);
+        assert_eq!(record2.vc_count, record1.vc_count);
+        assert_eq!(record2.repayment_rate, record1.repayment_rate);
+        assert_eq!(record2.tx_volume_30d, record1.tx_volume_30d);
+        assert_eq!(record2.previous_score, record1.previous_score);
+        assert_eq!(record2.last_updated, 1_500);
+        assert_eq!(record2.computed_at_ledger, env.ledger().sequence());
+        env.as_contract(&contract_id, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Score(subject.clone())),
+                PERS_TTL_EXTEND,
+                "score entry TTL must be extended on refresh",
+            );
+        });
+    }
+
+    #[test]
+    fn test_compute_score_refreshes_freshness_when_inputs_unchanged() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register(CreditOracle, ());
@@ -5018,12 +5080,18 @@ mod tests {
             .set_sequence_number(env.ledger().sequence() + 1);
         env.ledger().set_timestamp(env.ledger().timestamp() + 100);
 
-        // Second computation with identical inputs â€” write is skipped
+        // Second computation with identical inputs (issue #1322): the
+        // record is still rewritten so its freshness advances.
         client.compute_score(&subject);
         let record2 = client.get_score(&subject).unwrap();
 
-        // Timestamp shouldn't change because write was skipped
-        assert_eq!(record1.last_updated, record2.last_updated);
+        assert_eq!(record2.score, record1.score);
+        assert_eq!(record2.vc_count, record1.vc_count);
+        assert_eq!(record2.repayment_rate, record1.repayment_rate);
+        assert_eq!(record2.tx_volume_30d, record1.tx_volume_30d);
+        assert_eq!(record2.previous_score, record1.previous_score);
+        assert_eq!(record2.last_updated, record1.last_updated + 100);
+        assert_eq!(record2.computed_at_ledger, record1.computed_at_ledger + 1);
 
         // Change an input (anchor a VC)
         let feeder = Address::generate(&env);
@@ -5043,6 +5111,7 @@ mod tests {
         // Write occurred, so timestamp is updated
         assert!(record3.last_updated > record2.last_updated);
         assert_eq!(record3.vc_count, 1);
+        assert_eq!(record3.previous_score, Some(record2.score));
     }
 
     #[test]
