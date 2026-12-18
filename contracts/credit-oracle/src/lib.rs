@@ -1624,7 +1624,38 @@ impl CreditOracle {
                 soroban_sdk::vec![&env, subject.clone().into_val(&env)],
             );
             if is_deactivated {
+                // Issue #1321: overwrite any stale stored score so
+                // `get_score` reflects the drop to MIN_SCORE instead of a
+                // pre-deactivation high score, and stamp
+                // `computed_at_ledger` so the cooldown check at the top of
+                // `compute_score` applies to subsequent calls (otherwise a
+                // deactivated subject could append to `ScoreHistory` on
+                // every ledger).
+                let previous_score = env
+                    .storage()
+                    .persistent()
+                    .get::<_, ScoreRecord>(&DataKey::Score(subject.clone()))
+                    .map(|prev| prev.score);
+                let score_key = DataKey::Score(subject.clone());
+                env.storage().persistent().set(
+                    &score_key,
+                    &ScoreRecord {
+                        score: MIN_SCORE,
+                        last_updated: env.ledger().timestamp(),
+                        vc_count: 0,
+                        repayment_rate: 0,
+                        tx_volume_30d: 0,
+                        previous_score,
+                        computed_at_ledger: env.ledger().sequence(),
+                        stale: false,
+                    },
+                );
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
                 append_score_history(&env, &subject, MIN_SCORE);
+                env.events()
+                    .publish((symbol_short!("Score"),), (subject.clone(), MIN_SCORE));
                 return Ok(MIN_SCORE);
             }
 
@@ -3120,6 +3151,93 @@ mod tests {
             .expect("data should be (Address, u32)");
         assert_eq!(event_subject, subject, "event subject mismatch");
         assert_eq!(event_score, score, "event score mismatch");
+    }
+
+    /// Issue #1321: `compute_score` for a deactivated subject must overwrite
+    /// the stored `DataKey::Score` record with MIN_SCORE, emit the standard
+    /// `Score` event, and stamp `computed_at_ledger` so the cooldown blocks
+    /// repeat calls (and `ScoreHistory` spam) instead of leaving the stale
+    /// pre-deactivation score readable via `get_score`.
+    #[test]
+    fn test_compute_score_deactivated_subject_overwrites_stored_score() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+        let identity_oracle_id = env.register(identity_oracle::IdentityOracle, ());
+        let identity_client =
+            identity_oracle::IdentityOracleClient::new(&env, &identity_oracle_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.initialize(&admin);
+        identity_client.initialize(&admin);
+        client.set_compute_cooldown_ledgers(&admin, &10);
+
+        // Give the subject a stale high score before deactivation (cached VC
+        // count path, before the identity-oracle is linked).
+        client.register_feeder(&admin, &feeder);
+        client.set_vc_count(&feeder, &subject, &5);
+        let stale_score = client.compute_score(&subject);
+        assert!(stale_score > MIN_SCORE, "expected stale score > 300");
+        assert_eq!(client.get_score(&subject).unwrap().score, stale_score);
+
+        // Link the identity-oracle and deactivate the subject.
+        client.set_identity_oracle(&admin, &identity_oracle_id);
+        identity_client.deactivate_identity(&subject);
+        assert!(identity_client.is_deactivated(&subject));
+
+        // Advance past the cooldown from the stale computation.
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 10);
+        let computed_at = env.ledger().sequence();
+        let score = client.compute_score(&subject);
+        assert_eq!(score, MIN_SCORE);
+
+        // The standard Score event must fire with (subject, MIN_SCORE).
+        let events = env.events().all();
+        let mut score_event_count = 0u32;
+        for (event_contract_id, topics, data) in events.iter() {
+            if event_contract_id != contract_id || topics.len() != 1 {
+                continue;
+            }
+            let topic_sym: Symbol = topics
+                .get(0)
+                .unwrap()
+                .try_into_val(&env)
+                .expect("topic should be a Symbol");
+            if topic_sym != symbol_short!("Score") {
+                continue;
+            }
+            let (event_subject, event_score): (Address, u32) = data
+                .try_into_val(&env)
+                .expect("data should be (Address, u32)");
+            assert_eq!(event_subject, subject);
+            assert_eq!(event_score, MIN_SCORE);
+            score_event_count += 1;
+        }
+        assert_eq!(score_event_count, 1, "expected exactly one Score event");
+
+        // get_score must now return the overwritten MIN_SCORE record.
+        let record = client
+            .get_score(&subject)
+            .expect("score record should exist after deactivated compute");
+        assert_eq!(record.score, 300);
+        assert_eq!(record.vc_count, 0);
+        assert_eq!(record.previous_score, Some(stale_score));
+        assert_eq!(record.computed_at_ledger, computed_at);
+        assert_eq!(record.last_updated, env.ledger().timestamp());
+        assert!(!record.stale);
+
+        // Cooldown applies normally: an immediate repeat call is rejected
+        // and does not append another ScoreHistory entry.
+        let history_len = client.get_score_history(&subject).len();
+        assert_eq!(
+            client.try_compute_score(&subject),
+            Err(Ok(CreditOracleError::ComputeCooldownActive))
+        );
+        assert_eq!(client.get_score_history(&subject).len(), history_len);
     }
 
     #[test]
