@@ -200,17 +200,19 @@ mod tests {
         let mut repayment_event_count = 0;
         for i in 0..events.len() {
             let (event_contract, topics, data) = events.get(i).unwrap();
-            if event_contract != batch_id || topics.len() != 1 {
+            if event_contract != batch_id || topics.len() != 3 {
                 continue;
             }
             let topic: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
-            if topic == symbol_short!("Repay") {
-                let (event_lender, event_subject, event_amount, event_on_time): (
-                    Address,
-                    Address,
-                    i128,
-                    bool,
-                ) = data.try_into_val(&env).unwrap();
+            if topic == Symbol::new(&env, "RepaymentRecorded") {
+                // Same schema as `record_repayment`: subject and lender are
+                // topics, (amount, on_time) is the data payload.
+                let event_subject: Address =
+                    topics.get(1).unwrap().try_into_val(&env).unwrap();
+                let event_lender: Address =
+                    topics.get(2).unwrap().try_into_val(&env).unwrap();
+                let (event_amount, event_on_time): (i128, bool) =
+                    data.try_into_val(&env).unwrap();
                 let expected_entry = entries.get(repayment_event_count).unwrap();
                 assert_eq!(event_lender, lender);
                 assert_eq!(event_subject, expected_entry.subject);

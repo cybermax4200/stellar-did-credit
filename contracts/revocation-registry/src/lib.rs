@@ -271,6 +271,11 @@ fn record_revocation_entry(
         PERS_TTL_THRESHOLD,
         PERS_TTL_EXTEND,
     );
+    env.storage().persistent().extend_ttl(
+        &RevocationKey::RegisteredVCIssuer(vc_hash.clone()),
+        PERS_TTL_THRESHOLD,
+        PERS_TTL_EXTEND,
+    );
 
     let mut appended = false;
     if append_issuer_revocation(env, issuer, vc_hash, count) {
