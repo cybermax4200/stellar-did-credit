@@ -31,6 +31,7 @@ function inputArgs(i: ScoreProofInputs) {
     i.vcWeight,
     i.txWeight,
     i.repaymentWeight,
+    i.decayFloorScore,
     i.vcCount,
     i.lastUpdated,
     i.computedAtLedger,

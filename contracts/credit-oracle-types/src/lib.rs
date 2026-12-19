@@ -108,6 +108,8 @@ pub enum CreditOracleError {
     ReasonTooLong = 27,
     /// Computing a future ledger sequence would overflow `u32`.
     LedgerSequenceOverflow = 28,
+    /// Cross-contract invocation failed without a typed oracle error.
+    InvocationFailed = 29,
 }
 
 /// Weights used in credit score calculation.

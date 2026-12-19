@@ -4175,6 +4175,7 @@ describe("batchRevokeVC", () => {
       enabled: true,
       decayBpsPerDay: 5,
       minRecencyBps: 5000,
+      decayFloorScore: 300,
     };
 
     it("gets an enabled recency decay config", async () => {
@@ -4185,6 +4186,7 @@ describe("batchRevokeVC", () => {
               enabled: true,
               decay_bps_per_day: 5,
               min_recency_bps: 5000,
+              decay_floor_score: 300,
             },
           },
         },
@@ -4220,6 +4222,7 @@ describe("batchRevokeVC", () => {
         enabled: false,
         decayBpsPerDay: 12,
         minRecencyBps: 7500,
+        decayFloorScore: 300,
       });
       expect(mockContractCalls[0]).toMatchObject({
         contractId: mockConfig.creditOracleId,
@@ -4250,6 +4253,7 @@ describe("batchRevokeVC", () => {
         enabled: false,
         decayBpsPerDay: 5,
         minRecencyBps: 5000,
+        decayFloorScore: 300,
       });
       expect(mockContractCalls[0]).toMatchObject({
         contractId: mockConfig.creditOracleId,

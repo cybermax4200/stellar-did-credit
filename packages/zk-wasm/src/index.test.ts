@@ -26,6 +26,7 @@ const base = {
   vcWeight: 40,
   txWeight: 30,
   repaymentWeight: 30,
+  decayFloorScore: 300,
   vcCount: 10,
   lastUpdated: 1_700_000_000n,
   computedAtLedger: 1_234_567,

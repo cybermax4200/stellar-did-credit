@@ -27,3 +27,5 @@ getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 proptest = "1"
+# Cross-crate differential test for compute_score_pure (issue #1357).
+credit-oracle = { path = "../../contracts/credit-oracle" }
