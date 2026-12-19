@@ -22,7 +22,10 @@ use crate::range::{
 ///
 /// `v2`: the score commitment moved from a Pedersen-style linear combination to
 /// a Poseidon hash (issue #1185), which is a breaking circuit change.
-pub const CIRCUIT_DOMAIN: &[u8] = b"stellar-did-credit::score-gt-threshold::v2";
+/// `v3`: the commitment preimage gained the scoring weights (issue #1355) and
+/// the circuit gained the decay-floor, repayment-rate, weights-sum and
+/// freshness bindings (issues #1354, #1356, #1357).
+pub const CIRCUIT_DOMAIN: &[u8] = b"stellar-did-credit::score-gt-threshold::v3";
 
 /// Public inputs for the circuit.
 #[derive(Clone, Debug)]
@@ -68,6 +71,13 @@ pub struct ScoreWitness {
     pub vc_weight: u32,
     pub tx_weight: u32,
     pub repayment_weight: u32,
+    /// Recency-decay floor from the credit-oracle config (issue #1357):
+    /// with repayment history the score is at least
+    /// `min(decay_floor_score, MAX_SCORE)`.
+    pub decay_floor_score: u32,
+    /// Score before the decay floor is applied (Constraint 10 output);
+    /// `score == max(base_score, floor)` when `total_count > 0`.
+    pub base_score: u32,
     // Intermediate values (computed by the circuit, but provided for clarity)
     pub vc_score: u32,
     pub volume_score: u32,
@@ -84,9 +94,11 @@ pub struct ScoreWitness {
     pub q_volume: u32,
     pub q_cp: u32,
     pub q_rv: u32,
-    // total_count == 0 handling
+    // total_count == 0 handling (IsZero gadget, issue #1354):
+    // `total_count * total_count_inv == 1 - total_count_is_zero` and
+    // `total_count_is_zero * total_count == 0`.
     pub total_count_is_zero: bool,
-    pub total_count_inv: u32,
+    pub total_count_inv: Fr,
     // Commitment blinding
     pub blinding: Fr,
 }
@@ -110,6 +122,8 @@ impl Default for ScoreWitness {
             vc_weight: 60,
             tx_weight: 0,
             repayment_weight: 40,
+            decay_floor_score: 300,
+            base_score: 300,
             vc_score: 0,
             volume_score: 0,
             counterparty_bonus: 0,
@@ -122,8 +136,8 @@ impl Default for ScoreWitness {
             q_volume: 0,
             q_cp: 0,
             q_rv: 0,
-            total_count_is_zero: false,
-            total_count_inv: 0,
+            total_count_is_zero: true,
+            total_count_inv: Fr::from(0u32),
             blinding: Fr::from(0u32),
         }
     }
@@ -143,6 +157,8 @@ pub struct ScoreInputs {
     pub vc_weight: u32,
     pub tx_weight: u32,
     pub repayment_weight: u32,
+    /// Recency-decay floor (issue #1357); `0` disables the floor.
+    pub decay_floor_score: u32,
     pub vc_count: u32,
     pub last_updated: u64,
     pub computed_at_ledger: u32,
@@ -211,7 +227,14 @@ impl ScoreWitness {
                 + repay_score as u64 * inputs.repayment_weight as u64)
                 / 100,
         )?;
-        let score = (300 + composite as u64 * 550 / 100).clamp(300, 850) as u32;
+        let base_score = (300 + composite as u64 * 550 / 100).clamp(300, 850) as u32;
+        // Decay floor (issue #1357), matching credit-oracle semantics:
+        // only with repayment history, capped at MAX_SCORE.
+        let score = if inputs.total_count > 0 {
+            base_score.max(inputs.decay_floor_score.min(850))
+        } else {
+            base_score
+        };
 
         Ok(Self {
             score,
@@ -230,6 +253,8 @@ impl ScoreWitness {
             vc_weight: inputs.vc_weight,
             tx_weight: inputs.tx_weight,
             repayment_weight: inputs.repayment_weight,
+            decay_floor_score: inputs.decay_floor_score,
+            base_score,
             vc_score,
             volume_score,
             counterparty_bonus,
@@ -243,15 +268,20 @@ impl ScoreWitness {
             q_cp,
             q_rv,
             total_count_is_zero: inputs.total_count == 0,
-            total_count_inv: if inputs.total_count == 0 { 0 } else { 1 },
+            total_count_inv: if inputs.total_count == 0 {
+                Fr::from(0u32)
+            } else {
+                Fr::from(inputs.total_count).inverse().expect("non-zero")
+            },
             blinding,
         })
     }
 }
 
 impl ScoreWitness {
-    /// The 8 committed `ScoreRecord` fields as field elements, in commitment
-    /// order (see `commitment::poseidon_commit`).
+    /// The 11 committed `ScoreRecord` fields as field elements, in commitment
+    /// order (see `commitment::poseidon_commit`). The scoring weights are
+    /// committed too (issue #1355).
     pub fn commitment_fields(&self) -> [Fr; COMMIT_FIELDS] {
         [
             Fr::from(self.score),
@@ -262,6 +292,9 @@ impl ScoreWitness {
             Fr::from(self.last_updated),
             Fr::from(self.computed_at_ledger),
             Fr::from(self.stale as u32),
+            Fr::from(self.vc_weight),
+            Fr::from(self.tx_weight),
+            Fr::from(self.repayment_weight),
         ]
     }
 
@@ -385,6 +418,18 @@ fn enforce_score_record(
     let repayment_weight = UInt32::new_witness(cs.clone(), || {
         Ok(w.map(|w| w.repayment_weight).unwrap_or(0))
     })?;
+    let decay_floor_score = UInt32::new_witness(cs.clone(), || {
+        Ok(w.map(|w| w.decay_floor_score).unwrap_or(0))
+    })?;
+    let base_score =
+        UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.base_score).unwrap_or(300)))?;
+    // IsZero gadget witnesses for total_count (issue #1354).
+    let total_count_is_zero = Boolean::new_witness(cs.clone(), || {
+        Ok(w.map(|w| w.total_count_is_zero).unwrap_or(true))
+    })?;
+    let total_count_inv = FpVar::new_witness(cs.clone(), || {
+        Ok(w.map(|w| w.total_count_inv).unwrap_or(Fr::from(0u32)))
+    })?;
 
     // Intermediate values
     let vc_score = UInt32::new_witness(cs.clone(), || Ok(w.map(|w| w.vc_score).unwrap_or(0)))?;
@@ -456,34 +501,76 @@ fn enforce_score_record(
     enforce_min_u32(cs.clone(), &sum, 100, &tx_score)?;
     let tx_score_fp = uint32_to_fp(&tx_score);
 
-    // ---- Constraint 6: repayment_rate_score == floor(on_time_count * 100 / total_count) ----
-    // repayment_rate_score = (on_time_count * 10000 / total_count) / 100
-    //                       = floor(on_time_count * 100 / total_count)
-    // Enforce: on_time_count * 100 = repayment_rate_score * total_count + r, 0 <= r < total_count
+    // ---- Constraint 6: repayment rate (issue #1354) ----
+    // repayment_rate (bps) == floor(on_time_count * 10_000 / total_count)
+    // repayment_rate_score == repayment_rate / 100
+    //                       == floor(on_time_count * 100 / total_count)
+    // with total_count == 0 forcing on_time_count, repayment_rate and
+    // repayment_rate_score all to 0, and on_time_count <= total_count.
+    //
+    // IsZero gadget: total_count * inv == 1 - is_zero, is_zero * total == 0.
+    // Together these force is_zero == (total_count == 0).
+    let on_time_fp = uint32_to_fp(&on_time_count);
+    let total_fp = uint32_to_fp(&total_count);
+    let is_zero_fp = boolean_to_fp(&total_count_is_zero);
+    let one_fp = FpVar::constant(Fr::from(1u32));
+    (total_fp.clone() * total_count_inv).enforce_equal(&(one_fp.clone() - is_zero_fp.clone()))?;
+    (is_zero_fp.clone() * total_fp.clone()).enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
+
+    // on_time_count <= total_count: a UInt32 slack with
+    // on_time_count + slack == total_count exists iff the bound holds.
+    let on_time_slack_val = w
+        .map(|w| w.total_count.saturating_sub(w.on_time_count))
+        .unwrap_or(0);
+    let on_time_slack = UInt32::new_witness(cs.clone(), || Ok(on_time_slack_val))?;
+    (on_time_fp.clone() + uint32_to_fp(&on_time_slack)).enforce_equal(&total_fp)?;
+
     // repayment_rate_score <= 100 (range check, 7 bits)
     let rr_score_bits = repayment_rate_score.to_bits_le();
     for b in rr_score_bits.iter().skip(7) {
         b.enforce_equal(&Boolean::constant(false))?;
     }
-    let on_time_fp = uint32_to_fp(&on_time_count);
-    let total_fp = uint32_to_fp(&total_count);
     let hundred3 = FpVar::constant(Fr::from(100u32));
     let rr_score_fp = uint32_to_fp(&repayment_rate_score);
-    let on_time_100 = on_time_fp * hundred3;
-    let rr_times_total = rr_score_fp.clone() * total_fp.clone();
-    let rr_diff = on_time_100 - rr_times_total;
-    // rr_diff >= 0 and rr_diff < total_count
-    // Range-check rr_diff to 32 bits.
-    let rr_diff_bits = rr_diff.to_bits_le()?;
-    for b in rr_diff_bits.iter().skip(32) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
-    // Enforce rr_diff < total_count: total_count - rr_diff in [1, 2^32)
-    let total_minus_rr = total_fp - rr_diff.clone();
-    let tmr_bits = total_minus_rr.to_bits_le()?;
-    for b in tmr_bits.iter().skip(32) {
-        b.enforce_equal(&Boolean::constant(false))?;
-    }
+    let repayment_rate_fp = uint32_to_fp(&repayment_rate);
+
+    // Division with remainder r, 0 <= r < total_count (r == 0 when
+    // total_count == 0): `total_count - r - 1 + is_zero` must lie in
+    // [0, 2^32). When total_count > 0 this is the strict r < total_count
+    // bound the old encoding missed (it admitted r == total_count); when
+    // total_count == 0 it forces r == 0.
+    let enforce_remainder = |r: &FpVar<Fr>| -> Result<(), SynthesisError> {
+        let r_bits = r.to_bits_le()?;
+        for b in r_bits.iter().skip(32) {
+            b.enforce_equal(&Boolean::constant(false))?;
+        }
+        let slack = total_fp.clone() - r.clone() - one_fp.clone() + is_zero_fp.clone();
+        let slack_bits = slack.to_bits_le()?;
+        for b in slack_bits.iter().skip(32) {
+            b.enforce_equal(&Boolean::constant(false))?;
+        }
+        Ok(())
+    };
+
+    // on_time_count * 100 == repayment_rate_score * total_count + r
+    let rr_diff = on_time_fp.clone() * hundred3.clone() - rr_score_fp.clone() * total_fp.clone();
+    enforce_remainder(&rr_diff)?;
+    // total_count == 0 => repayment_rate_score == 0 (the equation above is
+    // 0 == 0 + 0 there and leaves the score free without this).
+    (is_zero_fp.clone() * rr_score_fp.clone()).enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
+
+    // on_time_count * 10_000 == repayment_rate * total_count + r2, so the
+    // committed repayment_rate (bps) is bound to the counts.
+    let bps_diff = on_time_fp * FpVar::constant(Fr::from(10_000u32))
+        - repayment_rate_fp.clone() * total_fp.clone();
+    enforce_remainder(&bps_diff)?;
+    // total_count == 0 => repayment_rate == 0.
+    (is_zero_fp.clone() * repayment_rate_fp.clone())
+        .enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
+
+    // repayment_rate == repayment_rate_score * 100 + r3, 0 <= r3 < 100.
+    let rate_rem = repayment_rate_fp - rr_score_fp.clone() * hundred3;
+    enforce_fp_less_than(cs.clone(), &rate_rem, 100)?;
 
     // ---- Constraint 7: repayment_volume_score == min(total_repaid / 100_000_000, 100) ----
     // q_rv = total_repaid / 100_000_000
@@ -517,11 +604,18 @@ fn enforce_score_record(
     let vc_weight_fp = uint32_to_fp(&vc_weight);
     let tx_weight_fp = uint32_to_fp(&tx_weight);
     let repay_weight_fp = uint32_to_fp(&repayment_weight);
+    // Weights must sum to 100 in-circuit (issue #1355); they are also bound
+    // into the Poseidon commitment below, so arbitrary weights (e.g.
+    // 100/100/100, or 100/0/0 on the strongest component) cannot inflate
+    // the proven score. The per-component minimum (MIN_COMPONENT_WEIGHT)
+    // is enforced by the credit-oracle when weights are proposed on-chain.
+    (vc_weight_fp.clone() + tx_weight_fp.clone() + repay_weight_fp.clone())
+        .enforce_equal(&FpVar::constant(Fr::from(100u32)))?;
     let composite_fp = uint32_to_fp(&composite);
     let hundred4 = FpVar::constant(Fr::from(100u32));
-    let vc_term = vc_score_fp * vc_weight_fp;
-    let tx_term = tx_score_fp * tx_weight_fp;
-    let repay_term = repay_score_fp * repay_weight_fp;
+    let vc_term = vc_score_fp * vc_weight_fp.clone();
+    let tx_term = tx_score_fp * tx_weight_fp.clone();
+    let repay_term = repay_score_fp * repay_weight_fp.clone();
     let numerator = vc_term + tx_term + repay_term;
     // composite == numerator / 100  =>  numerator == composite * 100 + r, 0 <= r < 100
     let composite_100 = composite_fp.clone() * hundred4;
@@ -531,18 +625,59 @@ fn enforce_score_record(
     // composite <= 100 exactly (issue #1352), not merely composite < 128.
     enforce_u32_less_than(&composite, 101)?;
 
-    // ---- Constraint 10: score == 300 + composite * 550 / 100 ----
-    // composite * 550 = (score - 300) * 100 + r, 0 <= r < 100
+    // ---- Constraint 10: base_score == 300 + composite * 550 / 100 ----
+    // composite * 550 = (base_score - 300) * 100 + r, 0 <= r < 100
     let score_fp = uint32_to_fp(&score);
+    let base_score_fp = uint32_to_fp(&base_score);
     let min_score = FpVar::constant(Fr::from(300u32));
     let five_fifty = FpVar::constant(Fr::from(550u32));
     let hundred5 = FpVar::constant(Fr::from(100u32));
     let composite_550 = composite_fp * five_fifty;
-    let score_minus_300 = score_fp.clone() - min_score;
-    let score_100 = score_minus_300 * hundred5;
-    let score_diff = composite_550 - score_100;
+    let base_minus_300 = base_score_fp.clone() - min_score;
+    let base_100 = base_minus_300 * hundred5;
+    let score_diff = composite_550 - base_100;
     // Exact remainder bound (issue #1352): 0 <= score_diff < 100, not < 128.
     enforce_fp_less_than(cs.clone(), &score_diff, 100)?;
+    // base_score in [300, 850] exactly (issue #1352).
+    enforce_u32_gte(&base_score, 300)?;
+    enforce_u32_less_than(&base_score, 851)?;
+
+    // ---- Constraint 10b: decay floor (issue #1357) ----
+    // score == base_score when total_count == 0, else
+    // score == max(base_score, min(decay_floor_score, 850)),
+    // matching credit-oracle::compute_score_pure exactly.
+    let floor_capped_val = w.map(|w| w.decay_floor_score.min(850)).unwrap_or(0);
+    let floor_capped = UInt32::new_witness(cs.clone(), || Ok(floor_capped_val))?;
+    enforce_min_u32(
+        cs.clone(),
+        &uint32_to_fp(&decay_floor_score),
+        850,
+        &floor_capped,
+    )?;
+    let floor_capped_fp = uint32_to_fp(&floor_capped);
+    // score >= base_score, and score equals one of the two candidates.
+    let score_minus_base = score_fp.clone() - base_score_fp.clone();
+    enforce_fp_less_than(cs.clone(), &score_minus_base, 551)?;
+    (score_minus_base.clone() * (score_fp.clone() - floor_capped_fp.clone()))
+        .enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
+    // With repayment history, score >= floor_capped: a UInt32 slack with
+    // floor_capped + slack == score + is_zero * 850. When total_count > 0
+    // the slack is score - floor_capped >= 0; when total_count == 0 the
+    // +850 headroom keeps it satisfiable for any floor.
+    let floor_slack_val = w
+        .map(|w| {
+            let headroom = if w.total_count == 0 { 850 } else { 0 };
+            w.score
+                .saturating_add(headroom)
+                .saturating_sub(w.decay_floor_score.min(850))
+        })
+        .unwrap_or(0);
+    let floor_slack = UInt32::new_witness(cs.clone(), || Ok(floor_slack_val))?;
+    (floor_capped_fp + uint32_to_fp(&floor_slack)).enforce_equal(
+        &(score_fp.clone() + is_zero_fp.clone() * FpVar::constant(Fr::from(850u32))),
+    )?;
+    // Without repayment history the floor must not apply at all.
+    (is_zero_fp.clone() * score_minus_base).enforce_equal(&FpVar::constant(Fr::from(0u32)))?;
     // score in [300, 850] exactly (issue #1352), not merely score < 1024.
     enforce_u32_gte(&score, 300)?;
     enforce_u32_less_than(&score, 851)?;
@@ -560,12 +695,21 @@ fn enforce_score_record(
         uint64_to_fp(&last_updated),
         uint32_to_fp(&computed_at_ledger),
         stale_fp,
+        // Scoring weights bound into the commitment (issue #1355).
+        vc_weight_fp,
+        tx_weight_fp,
+        repay_weight_fp,
         blinding,
     ];
     let computed = poseidon_commit_gadget(&inputs)?;
     computed.enforce_equal(commitment)?;
 
-    // ---- Constraint 12: Timestamp freshness ----
+    // ---- Constraint 12: Timestamp freshness (issue #1356) ----
+    // 0. score_timestamp == last_updated (the committed timestamp), so a
+    //    prover cannot freshen a stale score by claiming
+    //    score_timestamp == current_timestamp; and stale == false.
+    uint64_to_fp(&score_timestamp).enforce_equal(&uint64_to_fp(&last_updated))?;
+    stale.enforce_equal(&Boolean::constant(false))?;
     // 1. score_timestamp <= current_timestamp
     // 2. current_timestamp - score_timestamp <= max_validity_window
     let score_ts_val = w.map(|w| w.score_timestamp).unwrap_or(0);
@@ -612,7 +756,7 @@ impl ConstraintSynthesizer<Fr> for ScoreCircuit {
 // ---------------------------------------------------------------------------
 
 /// Domain separator for the tier-band circuit.
-pub const TIER_CIRCUIT_DOMAIN: &[u8] = b"stellar-did-credit::score-tier-band::v2";
+pub const TIER_CIRCUIT_DOMAIN: &[u8] = b"stellar-did-credit::score-tier-band::v3";
 
 /// Lower bounds (inclusive) of the tiers, indexed by `tier_level - 1`:
 /// Bronze `>= 600`, Silver `>= 700`, Gold `>= 800`.
@@ -764,6 +908,8 @@ mod tests {
             vc_weight: 40,
             tx_weight: 30,
             repayment_weight: 30,
+            decay_floor_score: 300,
+            base_score: 668,
             vc_score: 50,
             volume_score: 80,
             counterparty_bonus: 2,
@@ -777,7 +923,7 @@ mod tests {
             q_cp: 2,
             q_rv: 200,
             total_count_is_zero: false,
-            total_count_inv: 0,
+            total_count_inv: Fr::from(100u32).inverse().unwrap(),
             blinding: Fr::from(42u32),
         }
     }
@@ -974,6 +1120,7 @@ pub(crate) mod test_util {
             vc_weight: 40,
             tx_weight: 30,
             repayment_weight: 30,
+            decay_floor_score: 300,
             vc_count: 10,
             last_updated: 1_700_000_000,
             computed_at_ledger: 1_234_567,
@@ -1142,6 +1289,7 @@ mod adversarial_tests {
             vc_weight: 40,
             tx_weight: 30,
             repayment_weight: 30,
+            decay_floor_score: 300,
             vc_count: 10,
             last_updated: 1_700_000_000,
             computed_at_ledger: 1_234_567,
@@ -1925,6 +2073,274 @@ mod adversarial_tests {
             ScoreWitness::from_inputs(&hostile[0], Fr::from(1u32)).unwrap_err(),
             WitnessError::WeightsDoNotSumTo100
         );
+    }
+
+    fn derive(inputs: &ScoreInputs) -> ScoreWitness {
+        ScoreWitness::from_inputs(inputs, Fr::from(42u32)).unwrap()
+    }
+
+    fn base_inputs() -> ScoreInputs {
+        ScoreInputs {
+            vc_count: 10,
+            last_updated: 1_700_000_000,
+            computed_at_ledger: 1_234_567,
+            score_timestamp: 1_700_000_000,
+            vc_weight: 40,
+            tx_weight: 30,
+            repayment_weight: 30,
+            decay_floor_score: 300,
+            ..Default::default()
+        }
+    }
+
+    /// Issue #1354: total_count == 0 forces repayment_rate_score == 0 and
+    /// repayment_rate == 0; the old encoding left the score free in
+    /// [0, 127] there. Honest zero-history witness proves; forgeries that
+    /// keep composite/score/commitment consistent are rejected.
+    #[test]
+    fn zero_total_count_forces_zero_repayment_rate() {
+        let honest = derive(&ScoreInputs {
+            vc_points: 50,
+            ..base_inputs()
+        });
+        assert_eq!(
+            (
+                honest.total_count,
+                honest.repayment_rate,
+                honest.repayment_rate_score
+            ),
+            (0, 0, 0)
+        );
+        let p = threshold_inputs(&honest, 300);
+        assert!(threshold_satisfied(&honest, &p));
+        assert!(threshold_proves_and_verifies(&honest, &p));
+
+        // Forged repayment_rate_score = 100 with repay/composite/score
+        // recomputed to match (repay 50, composite 20+15=35, score 492).
+        let forged = tampered(&honest, |w| {
+            w.repayment_rate_score = 100;
+            w.repay_score = 50;
+            w.composite = 35;
+            w.base_score = 492;
+            w.score = 492;
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 300),
+            "rr_score at total=0",
+        );
+
+        // Forged committed repayment_rate with everything else honest.
+        let forged = tampered(&honest, |w| w.repayment_rate = 10_000);
+        assert_rejected(&forged, &threshold_inputs(&forged, 300), "rate at total=0");
+
+        // Lying about the IsZero flag itself.
+        let forged = tampered(&honest, |w| w.total_count_is_zero = false);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 300),
+            "is_zero=false at total=0",
+        );
+        let honest = reference_witness();
+        let forged = tampered(&honest, |w| w.total_count_is_zero = true);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "is_zero=true at total=100",
+        );
+    }
+
+    /// Issue #1354: on_time_count > total_count and a forged committed
+    /// repayment_rate fail R1CS satisfaction; on_time == total is accepted.
+    #[test]
+    fn on_time_above_total_and_forged_rate_are_rejected() {
+        let honest = derive(&ScoreInputs {
+            vc_points: 50,
+            on_time_count: 100,
+            total_count: 100,
+            ..base_inputs()
+        });
+        assert_eq!(
+            (honest.repayment_rate, honest.repayment_rate_score),
+            (10_000, 100)
+        );
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 300)
+        ));
+
+        // on_time = 101 > total = 100, rate/score forged consistently.
+        let forged = tampered(&honest, |w| {
+            w.on_time_count = 101;
+            w.total_count_inv = Fr::from(100u32).inverse().unwrap();
+        });
+        assert_rejected(&forged, &threshold_inputs(&forged, 300), "on_time > total");
+
+        // Committed rate inflated: 50/100 claimed as 9000 bps.
+        let honest = reference_witness();
+        assert_eq!(honest.repayment_rate, 5000);
+        let forged = tampered(&honest, |w| w.repayment_rate = 9000);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "forged repayment_rate",
+        );
+
+        // Rate consistent with counts but rr_score not rate/100.
+        let forged = tampered(&honest, |w| {
+            w.repayment_rate = 5099; // 5099/100 = 50, but 50*10000/100 = 5000
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "rate off by remainder",
+        );
+    }
+
+    /// Issue #1355: weights must sum to 100 in-circuit and are bound into
+    /// the commitment, so 100/100/100 and strongest-component weights with
+    /// a recomputed commitment are rejected by the sum constraint, and
+    /// swapping weights against a fixed commitment breaks the commitment.
+    #[test]
+    fn arbitrary_weights_are_rejected() {
+        let honest = reference_witness();
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 600)
+        ));
+
+        // 100/100/100 with composite/score forged to match.
+        let forged = tampered(&honest, |w| {
+            w.vc_weight = 100;
+            w.tx_weight = 100;
+            w.repayment_weight = 100;
+            w.composite = 100;
+            w.base_score = 850;
+            w.score = 850;
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "weights 100/100/100",
+        );
+
+        // Sum 99 / 101.
+        for (vc, tx, rp) in [(40, 30, 29), (40, 30, 31), (100, 0, 1)] {
+            let forged = tampered(&honest, |w| {
+                w.vc_weight = vc;
+                w.tx_weight = tx;
+                w.repayment_weight = rp;
+            });
+            assert_rejected(
+                &forged,
+                &threshold_inputs(&forged, 600),
+                "weights do not sum to 100",
+            );
+        }
+
+        // Weights swapped but commitment kept from the honest witness:
+        // the commitment preimage binds the weights.
+        let forged = tampered(&honest, |w| {
+            w.vc_weight = 30;
+            w.tx_weight = 40;
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&honest, 600),
+            "weights not in commitment preimage",
+        );
+    }
+
+    /// Issue #1356: score_timestamp must equal the committed last_updated
+    /// and stale must be false; freshening a stale score is rejected even
+    /// inside the validity window.
+    #[test]
+    fn stale_or_freshened_score_is_rejected() {
+        let honest = reference_witness();
+        assert!(threshold_satisfied(
+            &honest,
+            &threshold_inputs(&honest, 600)
+        ));
+
+        // Freshened: last_updated long ago, score_timestamp = now.
+        let forged = tampered(&honest, |w| {
+            w.last_updated = 1_600_000_000;
+        });
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 600),
+            "score_timestamp != last_updated",
+        );
+
+        // stale == true with an otherwise honest, fresh witness.
+        let forged = tampered(&honest, |w| w.stale = true);
+        assert_rejected(&forged, &threshold_inputs(&forged, 600), "stale == true");
+    }
+
+    /// Issue #1357: the decay floor raises the score only with repayment
+    /// history, is capped at 850, and cannot be claimed without history
+    /// or skipped when it applies.
+    #[test]
+    fn decay_floor_is_enforced_in_circuit() {
+        // Base score 300 (no points) with history and floor 600 -> 600.
+        let floored = derive(&ScoreInputs {
+            on_time_count: 0,
+            total_count: 1,
+            decay_floor_score: 600,
+            ..base_inputs()
+        });
+        assert_eq!((floored.base_score, floored.score), (300, 600));
+        let p = threshold_inputs(&floored, 599);
+        assert!(threshold_satisfied(&floored, &p));
+        assert!(threshold_proves_and_verifies(&floored, &p));
+
+        // Same floor without history: no raise.
+        let no_history = derive(&ScoreInputs {
+            decay_floor_score: 600,
+            ..base_inputs()
+        });
+        assert_eq!(no_history.score, 300);
+        assert!(threshold_satisfied(
+            &no_history,
+            &threshold_inputs(&no_history, 299)
+        ));
+        // Claiming the floor without history is rejected.
+        let forged = tampered(&no_history, |w| w.score = 600);
+        assert_rejected(
+            &forged,
+            &threshold_inputs(&forged, 599),
+            "floor without history",
+        );
+
+        // Skipping the floor when it applies is rejected.
+        let forged = tampered(&floored, |w| w.score = 300);
+        assert_rejected(&forged, &threshold_inputs(&forged, 299), "floor skipped");
+
+        // Floor above the cap is capped at 850.
+        let capped = derive(&ScoreInputs {
+            total_count: 1,
+            decay_floor_score: u32::MAX,
+            ..base_inputs()
+        });
+        assert_eq!(capped.score, 850);
+        assert!(threshold_satisfied(
+            &capped,
+            &threshold_inputs(&capped, 600)
+        ));
+
+        // Floor below base score leaves the score alone.
+        let below = derive(&ScoreInputs {
+            vc_points: 50,
+            tx_volume_30d: 50_000_000_000,
+            avg_counterparties: 10,
+            on_time_count: 50,
+            total_count: 100,
+            total_repaid: 20_000_000_000,
+            decay_floor_score: 600,
+            ..base_inputs()
+        });
+        assert_eq!((below.base_score, below.score), (668, 668));
+        assert!(threshold_satisfied(&below, &threshold_inputs(&below, 600)));
     }
 }
 

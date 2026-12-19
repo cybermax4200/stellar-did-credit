@@ -716,19 +716,6 @@ fn extend_instance_ttl(env: &Env) {
         .extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
-/// Require authorization from the stored admin (matching `maintain_storage`
-/// in `identity-oracle` and `revocation-registry`). Returns
-/// `NotAuthorized` before initialization instead of panicking.
-fn require_admin(env: &Env) -> Result<Address, CreditOracleError> {
-    let admin: Address = env
-        .storage()
-        .instance()
-        .get(&DataKey::Admin)
-        .ok_or(CreditOracleError::NotAuthorized)?;
-    admin.require_auth();
-    Ok(admin)
-}
-
 /// Record a subject's first score computation in the unified counters:
 /// one subject/borrower increment plus their scored volume, in a single
 /// load/save instead of the two duplicated counter writes this replaces.
@@ -1027,7 +1014,7 @@ impl CreditOracle {
     /// `identity-oracle` and `revocation-registry`.
     pub fn maintain_storage(env: Env) -> Result<(), CreditOracleError> {
         ensure_not_paused(&env)?;
-        require_admin(&env)?;
+        require_stored_admin(&env)?;
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -1795,9 +1782,11 @@ impl CreditOracle {
                         stale: false,
                     },
                 );
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&score_key, PERS_TTL_THRESHOLD, PERS_TTL_EXTEND);
+                env.storage().persistent().extend_ttl(
+                    &score_key,
+                    PERS_TTL_THRESHOLD,
+                    PERS_TTL_EXTEND,
+                );
                 append_score_history(&env, &subject, MIN_SCORE);
                 env.events()
                     .publish((symbol_short!("Score"),), (subject.clone(), MIN_SCORE));
@@ -2596,13 +2585,11 @@ impl CreditOracle {
         };
 
         env.storage().persistent().set(&dispute_key, &record);
-        env.storage()
-            .persistent()
-            .extend_ttl(
-                &dispute_key,
-                PERS_TTL_THRESHOLD,
-                DISPUTE_RECORD_TTL_LEDGERS,
-            );
+        env.storage().persistent().extend_ttl(
+            &dispute_key,
+            PERS_TTL_THRESHOLD,
+            DISPUTE_RECORD_TTL_LEDGERS,
+        );
 
         // Maintain a per-subject index of disputed keys for `list_disputes`.
         let index_key = DataKey::DisputeIndex(subject.clone());
@@ -2638,9 +2625,11 @@ impl CreditOracle {
                 depositor: subject.clone(),
             };
             env.storage().persistent().set(&bond_key, &bond);
-            env.storage()
-                .persistent()
-                .extend_ttl(&bond_key, PERS_TTL_THRESHOLD, DISPUTE_RECORD_TTL_LEDGERS);
+            env.storage().persistent().extend_ttl(
+                &bond_key,
+                PERS_TTL_THRESHOLD,
+                DISPUTE_RECORD_TTL_LEDGERS,
+            );
             token::TokenClient::new(&env, &token_id).transfer(
                 &subject,
                 &env.current_contract_address(),
@@ -2723,14 +2712,12 @@ impl CreditOracle {
                 // Forfeit the bond: track it per token so the admin can withdraw
                 // it later via `withdraw_forfeited_bonds` (issue #1320).
                 let forfeited_key = DataKey::ForfeitedBonds(bond.token.clone());
-                let current: i128 = env
-                    .storage()
-                    .persistent()
-                    .get(&forfeited_key)
-                    .unwrap_or(0);
+                let current: i128 = env.storage().persistent().get(&forfeited_key).unwrap_or(0);
                 env.storage().persistent().set(
                     &forfeited_key,
-                    &(current.checked_add(bond.amount).expect("forfeited bonds overflow")),
+                    &(current
+                        .checked_add(bond.amount)
+                        .expect("forfeited bonds overflow")),
                 );
             }
         }
@@ -2787,15 +2774,13 @@ impl CreditOracle {
             return Err(CreditOracleError::ForfeitedBondAmountInvalid);
         }
         let forfeited_key = DataKey::ForfeitedBonds(token.clone());
-        let current: i128 = env
-            .storage()
-            .persistent()
-            .get(&forfeited_key)
-            .unwrap_or(0);
+        let current: i128 = env.storage().persistent().get(&forfeited_key).unwrap_or(0);
         if amount > current {
             return Err(CreditOracleError::ForfeitedBondsInsufficient);
         }
-        let remaining = current.checked_sub(amount).expect("subtraction checked above");
+        let remaining = current
+            .checked_sub(amount)
+            .expect("subtraction checked above");
         if remaining == 0 {
             env.storage().persistent().remove(&forfeited_key);
         } else {
@@ -3313,8 +3298,7 @@ mod tests {
         let contract_id = env.register(CreditOracle, ());
         let client = CreditOracleClient::new(&env, &contract_id);
         let identity_oracle_id = env.register(identity_oracle::IdentityOracle, ());
-        let identity_client =
-            identity_oracle::IdentityOracleClient::new(&env, &identity_oracle_id);
+        let identity_client = identity_oracle::IdentityOracleClient::new(&env, &identity_oracle_id);
 
         let admin = Address::generate(&env);
         let feeder = Address::generate(&env);

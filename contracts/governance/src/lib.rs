@@ -61,6 +61,14 @@ pub enum GovernanceError {
     InvalidMetadataCid = 22,
     /// Emergency veto reason exceeds the maximum length (256 bytes).
     VetoReasonTooLong = 23,
+    /// Execution delay is below the configured minimum.
+    InvalidExecutionDelay = 24,
+    /// Proposer's registered weight is below the configured minimum.
+    InsufficientProposerWeight = 25,
+    /// Cross-contract call into the credit-oracle failed.
+    CreditOracleInvocationFailed = 26,
+    /// No pending admin transfer exists to accept.
+    NoPendingAdmin = 27,
 }
 
 /// Maximum allowed length in bytes for a proposal metadata CID/URI.
@@ -118,6 +126,12 @@ pub enum DataKey {
     PendingAdmin,
     /// Whether proposal creation, voting, and execution are paused.
     Paused,
+    /// Minimum voting period (ledgers) for new proposals.
+    MinVotingPeriod,
+    /// Minimum delay (ledgers) between proposal passing and execution.
+    MinExecutionDelay,
+    /// Minimum registered weight required to create a proposal.
+    MinProposerWeight,
 }
 
 /// Instance-storage TTL bump constants.

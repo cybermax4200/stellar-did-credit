@@ -166,7 +166,7 @@ function assertBytes32(name: string, v: Uint8Array): void {
 function validateInputs(i: ScoreProofInputs): void {
   for (const k of [
     "vcPoints", "avgCounterparties", "onTimeCount", "totalCount", "vcWeight",
-    "txWeight", "repaymentWeight", "vcCount", "computedAtLedger", "blinding",
+    "txWeight", "repaymentWeight", "decayFloorScore", "vcCount", "computedAtLedger", "blinding",
   ] as const) {
     assertU32(k, i[k]);
   }

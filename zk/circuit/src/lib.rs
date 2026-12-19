@@ -204,6 +204,7 @@ pub fn generate_tier_test_keys<R: RngCore + CryptoRng>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ark_ff::Field;
     use ark_std::rand::rngs::StdRng;
     use ark_std::rand::SeedableRng;
 
@@ -225,6 +226,8 @@ mod tests {
             vc_weight: 40,
             tx_weight: 30,
             repayment_weight: 30,
+            decay_floor_score: 300,
+            base_score: 668,
             vc_score: 50,
             volume_score: 80,
             counterparty_bonus: 2,
@@ -238,7 +241,7 @@ mod tests {
             q_cp: 2,
             q_rv: 200,
             total_count_is_zero: false,
-            total_count_inv: 0,
+            total_count_inv: Fr::from(100u32).inverse().unwrap(),
             blinding: Fr::from(42u32),
         }
     }
@@ -369,10 +372,11 @@ mod tests {
         proof.a.serialize_uncompressed(&mut bytes).unwrap();
         proof.b.serialize_uncompressed(&mut bytes).unwrap();
         proof.c.serialize_uncompressed(&mut bytes).unwrap();
+        // Regenerated for circuit v3 (weights in commitment preimage, #1355).
         let expected = [
-            0x90, 0x6b, 0x2b, 0x73, 0xab, 0x79, 0x89, 0x63, 0x82, 0x73, 0xcf, 0x9e, 0xb4, 0xa2,
-            0xd4, 0x1b, 0x68, 0xd7, 0xe1, 0xc0, 0x6d, 0x60, 0xaf, 0x15, 0xa4, 0x51, 0xf3, 0xbf,
-            0x41, 0x77, 0xda, 0x27,
+            0xe8, 0xda, 0x1c, 0xf6, 0xed, 0x3b, 0xe4, 0x14, 0xc4, 0x50, 0x8b, 0xd5, 0x33, 0xaa,
+            0xb4, 0x6c, 0x8d, 0xd0, 0x18, 0x9c, 0x45, 0xd7, 0xc2, 0x1d, 0x15, 0xd9, 0xf7, 0x82,
+            0xa0, 0xfa, 0x73, 0x71,
         ];
         assert_eq!(&Sha256::digest(&bytes)[..], &expected);
     }

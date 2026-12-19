@@ -57,6 +57,8 @@ export interface RecencyDecayConfig {
   enabled: boolean;
   decayBpsPerDay: number;
   minRecencyBps: number;
+  /** Minimum score preserved for subjects with repayment history. */
+  decayFloorScore: number;
 }
 export interface CredentialTypeWeight {
   type: string;
@@ -2548,7 +2550,8 @@ export class StellarDIDCreditSDK {
           new Address(publicKey).toScVal(),
           nativeToScVal(config.enabled),
           nativeToScVal(config.decayBpsPerDay, { type: "u32" }),
-          nativeToScVal(config.minRecencyBps, { type: "u32" })
+          nativeToScVal(config.minRecencyBps, { type: "u32" }),
+          nativeToScVal(config.decayFloorScore, { type: "u32" })
         ),
       )
       .setTimeout(this.config.timeoutSeconds ?? 30)
@@ -3146,13 +3149,14 @@ export class StellarDIDCreditSDK {
     const txStats = await this.getTxStats(subjectAddress) || { volume30d: 0n, txCount30d: 0, avgCounterparties: 0 };
     const repaymentRecord = await this.getRepaymentRecord(subjectAddress) || { onTimeCount: 0, totalCount: 0, totalRepaid: 0n };
     const weights = await this.getWeights();
+    const decayConfig = await this.getRecencyDecayConfig().catch(() => null);
 
     // Default simplified vcPoints logic (same as credit-oracle when decay is disabled)
     const vcPoints = Math.min(100, scoreRecord.vcCount * 20);
 
     const subjectHash = hash(nativeToScVal(subjectAddress, { type: "address" }).address().toXDR());
     const oracleHash = hash(nativeToScVal(this.config.creditOracleId, { type: "address" }).address().toXDR());
-    const domainHash = hash(Buffer.from("stellar-did-credit::score-gt-threshold::v2"));
+    const domainHash = hash(Buffer.from("stellar-did-credit::score-gt-threshold::v3"));
 
     // The scoring inputs shared by the prover and the commitment helper.
     const scoringArgs = [
@@ -3165,6 +3169,7 @@ export class StellarDIDCreditSDK {
       weights.vcWeight,
       weights.txWeight,
       weights.repaymentWeight,
+      decayConfig?.decayFloorScore ?? 300,
       scoreRecord.vcCount,
       BigInt(scoreRecord.lastUpdated),
       scoreRecord.computedAtLedger,
@@ -4076,6 +4081,7 @@ function parseRecencyDecayConfig(scVal: xdr.ScVal): RecencyDecayConfig {
     enabled: Boolean(raw["enabled"]),
     decayBpsPerDay: Number(raw["decay_bps_per_day"]),
     minRecencyBps: Number(raw["min_recency_bps"]),
+    decayFloorScore: Number(raw["decay_floor_score"] ?? 300),
   };
 }
 

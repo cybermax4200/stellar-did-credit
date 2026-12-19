@@ -11,17 +11,17 @@
 //! element:
 //!
 //! ```text
-//! state_0 = [ DOMAIN_TAG, f_0, f_1, ..., f_7, blinding ]      (width t = 10)
+//! state_0 = [ DOMAIN_TAG, f_0, f_1, ..., f_10, blinding ]     (width t = 13)
 //! state   = Poseidon-permutation(state_0)
 //! C       = state[1]
 //! ```
 //!
-//! All nine inputs fit in the rate (`rate = 9`, `capacity = 1`), so exactly one
+//! All twelve inputs fit in the rate (`rate = 12`, `capacity = 1`), so exactly one
 //! permutation is needed both natively and in-circuit. The same permutation
 //! code is used by the native prover, the WASM/SDK helper and the R1CS gadget
 //! (`poseidon_commit_gadget`), so the three agree bit-for-bit.
 //!
-//! The in-circuit cost is `3 * (8 * 10 + 60) = 420` multiplication
+//! The in-circuit cost is `3 * (8 * 13 + 60) = 492` multiplication
 //! constraints (each S-box `x^5` costs 3; the MDS layer and round constants are
 //! linear and free), versus ~25,000 for a SHA-256 commitment.
 //!
@@ -37,12 +37,12 @@ use ark_std::rand::RngCore;
 use std::sync::OnceLock;
 
 /// Number of committed score-record fields (excluding the blinding factor).
-pub const COMMIT_FIELDS: usize = 8;
+pub const COMMIT_FIELDS: usize = 11;
 /// Number of Poseidon inputs: the score-record fields plus the blinding factor.
 pub const COMMIT_INPUTS: usize = COMMIT_FIELDS + 1;
 
 /// Poseidon state width `t = rate + capacity`.
-pub const POSEIDON_WIDTH: usize = 10;
+pub const POSEIDON_WIDTH: usize = 13;
 /// Poseidon rate (number of absorbed elements per permutation).
 pub const POSEIDON_RATE: usize = POSEIDON_WIDTH - 1;
 /// S-box exponent (`x -> x^5`; `gcd(5, r - 1) = 1` for BLS12-381 `Fr`).
@@ -57,7 +57,7 @@ pub const POSEIDON_PRIME_BITS: u64 = 255;
 /// Domain tag placed in the capacity element. Interpreted as a big-endian
 /// integer (21 bytes, well below the 255-bit modulus), so no extra hash is
 /// involved anywhere in the commitment path.
-pub const COMMITMENT_DOMAIN: &[u8] = b"sdc::score-commit::v2";
+pub const COMMITMENT_DOMAIN: &[u8] = b"sdc::score-commit::v3";
 
 /// Round constants and MDS matrix for the commitment permutation.
 pub struct PoseidonParams {
@@ -123,7 +123,7 @@ pub fn poseidon_permute(state: &mut [Fr; POSEIDON_WIDTH]) {
     }
 }
 
-/// Fixed-length Poseidon hash of the nine commitment inputs with an explicit
+/// Fixed-length Poseidon hash of the twelve commitment inputs with an explicit
 /// capacity tag. Exposed so tests can cross-check against arkworks' sponge
 /// (tag = 0); production code uses [`poseidon_commit`].
 pub fn poseidon_hash_with_tag(inputs: &[Fr; COMMIT_INPUTS], tag: Fr) -> Fr {
@@ -134,7 +134,7 @@ pub fn poseidon_hash_with_tag(inputs: &[Fr; COMMIT_INPUTS], tag: Fr) -> Fr {
     state[1]
 }
 
-/// Commit to the 8 score-record fields with the given blinding factor.
+/// Commit to the 11 score-record fields with the given blinding factor.
 ///
 /// Fields (in order):
 ///   0: score
@@ -145,6 +145,13 @@ pub fn poseidon_hash_with_tag(inputs: &[Fr; COMMIT_INPUTS], tag: Fr) -> Fr {
 ///   5: last_updated
 ///   6: computed_at_ledger
 ///   7: stale (0 or 1)
+///   8: vc_weight
+///   9: tx_weight
+///  10: repayment_weight
+///
+/// The scoring weights are part of the preimage (issue #1355) so a prover
+/// cannot inflate the proven score with weights other than the committed
+/// ones. Adding them was a breaking change: domain tag bumped to `v3`.
 pub fn poseidon_commit(fields: &[Fr; COMMIT_FIELDS], blinding: Fr) -> Fr {
     let mut inputs = [Fr::from(0u32); COMMIT_INPUTS];
     inputs[..COMMIT_FIELDS].copy_from_slice(fields);
@@ -172,7 +179,7 @@ impl PoseidonCommitment {
         Self
     }
 
-    /// Commit to the 8 score-record fields (see [`poseidon_commit`]).
+    /// Commit to the 11 score-record fields (see [`poseidon_commit`]).
     pub fn commit(&self, fields: &[Fr; COMMIT_FIELDS], blinding: Fr) -> Fr {
         poseidon_commit(fields, blinding)
     }
@@ -193,7 +200,7 @@ fn sbox_gadget(x: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
     Ok(x4 * x)
 }
 
-/// In-circuit Poseidon commitment. `inputs` are the 8 score-record fields
+/// In-circuit Poseidon commitment. `inputs` are the 11 score-record fields
 /// followed by the blinding factor, in the same order as [`poseidon_commit`].
 pub fn poseidon_commit_gadget(
     inputs: &[FpVar<Fr>; COMMIT_INPUTS],
@@ -251,6 +258,9 @@ mod tests {
             Fr::from(1_700_000_000u64),
             Fr::from(1_234_567u32),
             Fr::from(0u32),
+            Fr::from(40u32),
+            Fr::from(30u32),
+            Fr::from(30u32),
         ]
     }
 
@@ -293,7 +303,7 @@ mod tests {
     }
 
     /// Independent cross-check of the permutation against arkworks' own
-    /// Poseidon sponge (same parameters, capacity tag 0, one absorb of 9
+    /// Poseidon sponge (same parameters, capacity tag 0, one absorb of 12
     /// elements followed by one squeeze == one permutation).
     #[test]
     fn matches_arkworks_sponge() {
@@ -379,11 +389,11 @@ mod tests {
         let p = poseidon_params();
         assert_eq!(
             hex32(p.ark[0][0]),
-            "5ea9e5d10ba6da9024c548dcb8375695c6fc6e02396db37e10f1ee7e17b73339"
+            "225de99fe4fc075169f6b6d285daec5ec9ab0734cbe70878363088b218a9f4b0"
         );
         assert_eq!(
             hex32(p.mds[0][0]),
-            "69426c93d2c7eca27dfd2adf6d3b4308f812835cda27767f1e74ed19f9d56a86"
+            "1d86646cae87db030bac19181fae872eddfb352c427a982a58e3c271dc95fc6d"
         );
 
         let mut st = [Fr::from(0u32); POSEIDON_WIDTH];
@@ -393,24 +403,24 @@ mod tests {
         poseidon_permute(&mut st);
         assert_eq!(
             hex32(st[0]),
-            "0b644e76ab8fb286571944fd9a9aaf9e5f07466efb5fc9d2bb2bfd5fafa4364f"
+            "0a81402c248134715bc2df8914987c153e6b024ccea4fc073f5591c0d761d20f"
         );
         assert_eq!(
-            hex32(st[9]),
-            "71fe21a3573ce25c79f2b6b2a592aaaadd8870d3eed7ceceeeb812fdde7b8066"
+            hex32(st[POSEIDON_WIDTH - 1]),
+            "38d3189e824d08ca3b64b139076cc24bb595e1be518a26620575b7470f2be447"
         );
 
         // Vector 0: all-zero record, zero blinding.
         let zero = [Fr::from(0u32); COMMIT_FIELDS];
         assert_eq!(
             hex32(poseidon_commit(&zero, Fr::from(0u32))),
-            "72648232330eef62ee941a5033161ad21e5d57da5480421506bbe73a9d827c24"
+            "50a395dcf231fa31b60628b414b98b3706cdfb741ad7295281c9e8a57e86d587"
         );
 
         // Vector 1: the reference witness used across the circuit tests.
         assert_eq!(
             hex32(poseidon_commit(&sample_fields(), Fr::from(42u32))),
-            "353d66f7722667f8eeb6000c417883172f1ac2ae5d59cb20bc2d9671a182c2d1"
+            "1f273b21d3156b9c59899bdb76e56ddf500219e8e9f796eda717fc4df4c73883"
         );
 
         // Vector 2: large values near each field's type maximum.
@@ -423,10 +433,13 @@ mod tests {
             Fr::from(u64::MAX),
             Fr::from(u32::MAX),
             Fr::from(1u32),
+            Fr::from(100u32),
+            Fr::from(100u32),
+            Fr::from(100u32),
         ];
         assert_eq!(
             hex32(poseidon_commit(&big, Fr::from(u64::MAX))),
-            "265efb8caab994f8a5a3913427464591f4bf5c7e38c2677de18262d0d94b2677"
+            "1ce82014e45b7aff5f921f1bd71b9106e6eefadf9fbf3e01794367e85d826b87"
         );
     }
 

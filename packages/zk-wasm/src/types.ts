@@ -21,6 +21,8 @@ export interface ScoreProofInputs {
   vcWeight: number;
   txWeight: number;
   repaymentWeight: number;
+  /** Recency-decay floor from the credit-oracle config (issue #1357). */
+  decayFloorScore: number;
   /** Committed ScoreRecord fields. */
   vcCount: number;
   /** Ledger timestamp (u64). */
