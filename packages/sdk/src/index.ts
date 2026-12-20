@@ -2606,8 +2606,8 @@ export class StellarDIDCreditSDK {
     })
       .addOperation(
         contract.call(
-          "get_credential_type_weight",
-          nativeToScVal(credentialType),
+          "get_vc_type_weight",
+          nativeToScVal(credentialType, { type: "symbol" }),
         ),
       )
       .setTimeout(30)
@@ -2658,9 +2658,9 @@ export class StellarDIDCreditSDK {
     })
       .addOperation(
         contract.call(
-          "set_credential_type_weight",
+          "set_vc_type_weight",
           new Address(publicKey).toScVal(),
-          nativeToScVal(credentialType),
+          nativeToScVal(credentialType, { type: "symbol" }),
           nativeToScVal(weightBps, { type: "u32" }),
         ),
       )

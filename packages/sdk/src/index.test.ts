@@ -4301,11 +4301,11 @@ describe("batchRevokeVC", () => {
       });
 
       const sdk = new StellarDIDCreditSDK(mockConfig);
-      await expect(sdk.getCredentialTypeWeight("unregistered-type")).resolves.toBe(100);
+      await expect(sdk.getCredentialTypeWeight("unregistered_type")).resolves.toBe(100);
       expect(mockContractCalls[0]).toMatchObject({
         contractId: mockConfig.creditOracleId,
-        method: "get_credential_type_weight",
-        args: [{ value: "unregistered-type" }],
+        method: "get_vc_type_weight",
+        args: [{ value: "unregistered_type", type: "symbol" }],
       });
     });
 
@@ -4321,10 +4321,13 @@ describe("batchRevokeVC", () => {
       expect(mockGetAccount).toHaveBeenCalledWith("GADMIN");
       expect(mockContractCalls[0]).toMatchObject({
         contractId: mockConfig.creditOracleId,
-        method: "set_credential_type_weight",
+        method: "set_vc_type_weight",
       });
       expect(mockContractCalls[0]?.args[0]).toMatchObject({ address: "GADMIN" });
-      expect(mockContractCalls[0]?.args[1]).toMatchObject({ value: "employment" });
+      expect(mockContractCalls[0]?.args[1]).toMatchObject({
+        value: "employment",
+        type: "symbol",
+      });
       expect(mockContractCalls[0]?.args[2]).toMatchObject({ value: 125, type: "u32" });
       expect(mockSendTransaction).toHaveBeenCalledTimes(1);
     });
