@@ -2340,55 +2340,49 @@ export class StellarDIDCreditSDK {
   }
 
   /**
-   * Fetch a subject's 30-day transaction statistics from the credit-oracle.
+   * Fetch a subject's 30-day transaction statistics directly from
+   * `credit-oracle` persistent ledger storage (`DataKey::TxStats(subject)`).
+   *
+   * Reads the contract storage entry via `getLedgerEntries` without invoking a
+   * contract getter, so it works against already-deployed `credit-oracle`
+   * contracts as well as future versions.
    *
    * @param subjectAddress - Stellar public-key address of the subject
    * @returns Transaction volume (in stroops), transaction count, and average
-   * counterparties, or null if no statistics are recorded for the subject
+   * counterparties, or `null` if no statistics are recorded for the subject
    */
   async getTxStats(subjectAddress: string): Promise<TxStats | null> {
-    const server = this.server;
-    const contract = new Contract(this.config.creditOracleId);
-    const sourceAccount = new Account(this.config.simAccount, "0");
-
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(
-        contract.call("get_tx_stats", new Address(subjectAddress).toScVal()),
-      )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
-      .build();
-
-    const sim = await server.simulateTransaction(tx);
-    if (SorobanRpc.Api.isSimulationError(sim)) {
-      throwContractError(sim.error, "credit-oracle");
+    const ledgerKey = buildCreditOracleDataKey(
+      this.config.creditOracleId,
+      "TxStats",
+      subjectAddress,
+    );
+    const response = await this.server.getLedgerEntries(ledgerKey);
+    const entry = response?.entries?.[0];
+    if (!entry) {
+      return null;
     }
 
-    if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+    const valueScVal = extractContractDataValue(entry);
+    if (!valueScVal) {
+      return null;
     }
 
-    const resultScVal = sim.result?.retval;
-    if (!resultScVal) {
-      throw new Error("No return value in simulation result");
-    }
-
-    const native = scValToNative(resultScVal);
-    if (native === null || native === undefined) {
+    const native = scValToNative(valueScVal);
+    if (native === null || native === undefined || typeof native !== "object") {
       return null;
     }
     const raw = native as Record<string, unknown>;
     return {
-      volume30d: BigInt(raw["volume_30d"] as bigint),
+      volume30d: BigInt(raw["volume_30d"] as bigint | number | string),
       txCount30d: Number(raw["tx_count_30d"]),
       avgCounterparties: Number(raw["avg_counterparties"]),
     };
   }
 
   /**
-   * Fetch a subject's repayment record from the credit-oracle.
+   * Fetch a subject's repayment record directly from `credit-oracle`
+   * persistent ledger storage (`DataKey::RepaymentRecord(subject)`).
    *
    * Legacy V1 records contain only the on-time and total counts, so their
    * cumulative repaid amount is returned as `0n`.
@@ -2397,36 +2391,24 @@ export class StellarDIDCreditSDK {
    * @returns The repayment record, or `null` if no record exists
    */
   async getRepaymentRecord(subjectAddress: string): Promise<RepaymentRecord | null> {
-    const server = this.server;
-    const contract = new Contract(this.config.creditOracleId);
-    const sourceAccount = new Account(this.config.simAccount, "0");
-
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: this.config.baseFee || BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(
-        contract.call("get_repayment_record", new Address(subjectAddress).toScVal()),
-      )
-      .setTimeout(this.config.timeoutSeconds ?? 30)
-      .build();
-
-    const sim = await server.simulateTransaction(tx);
-    if (SorobanRpc.Api.isSimulationError(sim)) {
-      throwContractError(sim.error, "credit-oracle");
+    const ledgerKey = buildCreditOracleDataKey(
+      this.config.creditOracleId,
+      "RepaymentRecord",
+      subjectAddress,
+    );
+    const response = await this.server.getLedgerEntries(ledgerKey);
+    const entry = response?.entries?.[0];
+    if (!entry) {
+      return null;
     }
 
-    if (!SorobanRpc.Api.isSimulationSuccess(sim)) {
-      throw new Error("Simulation returned unexpected response");
+    const valueScVal = extractContractDataValue(entry);
+    if (!valueScVal) {
+      return null;
     }
 
-    const resultScVal = sim.result?.retval;
-    if (!resultScVal) {
-      throw new Error("No return value in simulation result");
-    }
-
-    const native = scValToNative(resultScVal);
-    if (native === null || native === undefined) {
+    const native = scValToNative(valueScVal);
+    if (native === null || native === undefined || typeof native !== "object") {
       return null;
     }
     const raw = native as Record<string, unknown>;
@@ -2436,7 +2418,7 @@ export class StellarDIDCreditSDK {
       totalRepaid:
         raw["total_repaid"] === undefined || raw["total_repaid"] === null
           ? 0n
-          : BigInt(raw["total_repaid"] as bigint),
+          : BigInt(raw["total_repaid"] as bigint | number | string),
     };
   }
 
@@ -4576,6 +4558,58 @@ function withTimeout<T>(
       },
     );
   });
+}
+
+/**
+ * Build a Soroban persistent `LedgerKey::ContractData` for a subject-keyed
+ * `credit-oracle` `DataKey` tuple variant (`DataKey::TxStats(Address)` or
+ * `DataKey::RepaymentRecord(Address)`).
+ */
+export function buildCreditOracleDataKey(
+  creditOracleId: string,
+  variant: "TxStats" | "RepaymentRecord",
+  subjectAddress: string,
+): xdr.LedgerKey {
+  const contractAddress = new Address(creditOracleId);
+  const scAddress =
+    typeof contractAddress.toScAddress === "function"
+      ? contractAddress.toScAddress()
+      : (contractAddress.toScVal() as unknown as xdr.ScAddress);
+
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: scAddress,
+      key: xdr.ScVal.scvVec([
+        xdr.ScVal.scvSymbol(variant),
+        new Address(subjectAddress).toScVal(),
+      ]),
+      durability: xdr.ContractDataDurability.persistent(),
+    }),
+  );
+}
+
+function extractContractDataValue(entry: unknown): xdr.ScVal | null {
+  if (!entry || typeof entry !== "object") {
+    return null;
+  }
+  const entryVal = (entry as { val?: unknown }).val;
+  if (!entryVal || typeof entryVal !== "object") {
+    return null;
+  }
+  const entryValRec = entryVal as Record<string, unknown>;
+  const contractData =
+    typeof entryValRec.contractData === "function"
+      ? (entryValRec.contractData as () => unknown)()
+      : entryValRec.contractData;
+  if (!contractData || typeof contractData !== "object") {
+    return null;
+  }
+  const contractDataRec = contractData as Record<string, unknown>;
+  const valueScVal =
+    typeof contractDataRec.val === "function"
+      ? (contractDataRec.val as () => unknown)()
+      : contractDataRec.val;
+  return (valueScVal as xdr.ScVal | undefined) ?? null;
 }
 
 function sleep(ms: number): Promise<void> {

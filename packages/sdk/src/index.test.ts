@@ -3160,17 +3160,27 @@ describe("StellarDIDCreditSDK", () => {
   });
 
   describe("getTxStats", () => {
-    it("returns TxStats on success", async () => {
-      mockSimulateTransaction.mockResolvedValueOnce({
-        result: {
-          retval: {
-            value: {
-              volume_30d: 1000n,
-              tx_count_30d: 5,
-              avg_counterparties: 2,
+    beforeEach(() => {
+      mockGetLedgerEntries.mockClear();
+    });
+
+    it("reads persistent DataKey::TxStats(subject) via getLedgerEntries", async () => {
+      mockGetLedgerEntries.mockResolvedValueOnce({
+        entries: [
+          {
+            val: {
+              contractData: () => ({
+                val: () => ({
+                  value: {
+                    volume_30d: 1000n,
+                    tx_count_30d: 5,
+                    avg_counterparties: 2,
+                  },
+                }),
+              }),
             },
           },
-        },
+        ],
       });
       const sdk = new StellarDIDCreditSDK(mockConfig);
       const stats = await sdk.getTxStats(subjectAddress);
@@ -3179,26 +3189,28 @@ describe("StellarDIDCreditSDK", () => {
         txCount30d: 5,
         avgCounterparties: 2,
       });
-      expect(mockLastContractCall).toMatchObject({
-        contractId: mockConfig.creditOracleId,
-        method: "get_tx_stats",
-        args: [{ address: subjectAddress }],
+      expect(mockSimulateTransaction).not.toHaveBeenCalled();
+      expect(mockGetLedgerEntries).toHaveBeenCalledTimes(1);
+      const [ledgerKey] = mockGetLedgerEntries.mock.calls[0];
+      expect(ledgerKey).toMatchObject({
+        data: {
+          contract: { address: mockConfig.creditOracleId },
+          durability: "persistent",
+        },
       });
-      expect(mockSimulateTransaction).toHaveBeenCalledTimes(1);
+      expect(ledgerKey.data.key[0].toXDR()).toBe("symbol:TxStats");
+      expect(ledgerKey.data.key[1]).toEqual({ address: subjectAddress });
     });
 
-    it("returns null if not found", async () => {
-      mockSimulateTransaction.mockResolvedValueOnce({
-        result: { retval: { value: null } },
+    it("returns null if no ledger entry exists", async () => {
+      mockGetLedgerEntries.mockResolvedValueOnce({
+        entries: [],
       });
       const sdk = new StellarDIDCreditSDK(mockConfig);
       const stats = await sdk.getTxStats(subjectAddress);
       expect(stats).toBeNull();
-      expect(mockLastContractCall).toMatchObject({
-        contractId: mockConfig.creditOracleId,
-        method: "get_tx_stats",
-        args: [{ address: subjectAddress }],
-      });
+      expect(mockSimulateTransaction).not.toHaveBeenCalled();
+      expect(mockGetLedgerEntries).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -3310,17 +3322,27 @@ describe("StellarDIDCreditSDK", () => {
   });
 
   describe("getRepaymentRecord", () => {
-    it("returns RepaymentRecord on success", async () => {
-      mockSimulateTransaction.mockResolvedValueOnce({
-        result: {
-          retval: {
-            value: {
-              on_time_count: 10,
-              total_count: 12,
-              total_repaid: 500n,
+    beforeEach(() => {
+      mockGetLedgerEntries.mockClear();
+    });
+
+    it("reads persistent DataKey::RepaymentRecord(subject) via getLedgerEntries", async () => {
+      mockGetLedgerEntries.mockResolvedValueOnce({
+        entries: [
+          {
+            val: {
+              contractData: () => ({
+                val: () => ({
+                  value: {
+                    on_time_count: 10,
+                    total_count: 12,
+                    total_repaid: 500n,
+                  },
+                }),
+              }),
             },
           },
-        },
+        ],
       });
       const sdk = new StellarDIDCreditSDK(mockConfig);
       const record = await sdk.getRepaymentRecord(subjectAddress);
@@ -3329,18 +3351,35 @@ describe("StellarDIDCreditSDK", () => {
         totalCount: 12,
         totalRepaid: 500n,
       });
+      expect(mockSimulateTransaction).not.toHaveBeenCalled();
+      expect(mockGetLedgerEntries).toHaveBeenCalledTimes(1);
+      const [ledgerKey] = mockGetLedgerEntries.mock.calls[0];
+      expect(ledgerKey).toMatchObject({
+        data: {
+          contract: { address: mockConfig.creditOracleId },
+          durability: "persistent",
+        },
+      });
+      expect(ledgerKey.data.key[0].toXDR()).toBe("symbol:RepaymentRecord");
+      expect(ledgerKey.data.key[1]).toEqual({ address: subjectAddress });
     });
 
     it("defaults the cumulative amount to zero for a legacy V1 record", async () => {
-      mockSimulateTransaction.mockResolvedValueOnce({
-        result: {
-          retval: {
-            value: {
-              on_time_count: 8,
-              total_count: 10,
+      mockGetLedgerEntries.mockResolvedValueOnce({
+        entries: [
+          {
+            val: {
+              contractData: () => ({
+                val: () => ({
+                  value: {
+                    on_time_count: 8,
+                    total_count: 10,
+                  },
+                }),
+              }),
             },
           },
-        },
+        ],
       });
       const sdk = new StellarDIDCreditSDK(mockConfig);
 
@@ -3351,13 +3390,14 @@ describe("StellarDIDCreditSDK", () => {
       });
     });
 
-    it("returns null if not found", async () => {
-      mockSimulateTransaction.mockResolvedValueOnce({
-        result: { retval: { value: null } },
+    it("returns null if no ledger entry exists", async () => {
+      mockGetLedgerEntries.mockResolvedValueOnce({
+        entries: [],
       });
       const sdk = new StellarDIDCreditSDK(mockConfig);
       const record = await sdk.getRepaymentRecord(subjectAddress);
       expect(record).toBeNull();
+      expect(mockSimulateTransaction).not.toHaveBeenCalled();
     });
   });
 
