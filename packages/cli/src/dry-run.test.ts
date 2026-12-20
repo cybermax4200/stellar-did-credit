@@ -239,4 +239,51 @@ describe("CLI --dry-run option", () => {
     expect(errOutput).toContain("Simulation Failed");
     expect(errOutput).toContain("Error(Contract, #1)");
   });
+
+  it("anchor-vc --type --dry-run encodes credential_type as ScVal::Symbol (#1374)", async () => {
+    const { xdr } = await import("@stellar/stellar-sdk");
+
+    await program.parseAsync([
+      "node",
+      "stellar-did",
+      "anchor-vc",
+      secret,
+      subject,
+      vcHash,
+      "--type",
+      "kyc_tier1",
+      "--dry-run",
+    ]);
+
+    expect(mockSimulateTransaction).toHaveBeenCalledTimes(1);
+    expect(mockIssueVC).not.toHaveBeenCalled();
+    expect(mockProcessExit).toHaveBeenCalledWith(0);
+
+    const simulatedTx = mockSimulateTransaction.mock.calls[0][0] as {
+      operations: { func?: { invokeContract: () => { functionName: () => Buffer; args: () => { switch: () => unknown; sym: () => Buffer }[] } } }[];
+    };
+    const invoke = simulatedTx.operations[0]?.func?.invokeContract();
+    expect(invoke?.functionName().toString()).toBe("anchor_vc_typed");
+    const args = invoke?.args() ?? [];
+    expect(args).toHaveLength(4);
+    expect(args[3]?.switch()).toBe(xdr.ScValType.scvSymbol());
+    expect(args[3]?.sym().toString()).toBe("kyc_tier1");
+  });
+
+  it("anchor-vc --type rejects invalid Soroban symbols before simulation (#1374)", async () => {
+    await expect(
+      program.parseAsync([
+        "node",
+        "stellar-did",
+        "anchor-vc",
+        secret,
+        subject,
+        vcHash,
+        "--type",
+        "bad-symbol!",
+        "--dry-run",
+      ]),
+    ).rejects.toThrow(/Soroban Symbol/);
+    expect(mockSimulateTransaction).not.toHaveBeenCalled();
+  });
 });

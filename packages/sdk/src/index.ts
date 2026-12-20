@@ -14,7 +14,30 @@ import {
 
 export const MIN_SCORE = 300;
 export const MAX_SCORE = 850;
+export const SOROBAN_SYMBOL_MAX_LENGTH = 32;
+const SOROBAN_SYMBOL_PATTERN = /^[a-zA-Z0-9_]+$/;
 const BATCH_ANCHOR_MAX_SIZE = 10;
+
+/**
+ * Validates that `value` conforms to Soroban `Symbol` character and length
+ * rules (`[a-zA-Z0-9_]`, 1–32 characters).
+ */
+export function validateSorobanSymbol(
+  value: string,
+  label = "credential type",
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > SOROBAN_SYMBOL_MAX_LENGTH ||
+    !SOROBAN_SYMBOL_PATTERN.test(value)
+  ) {
+    throw new Error(
+      `Invalid ${label} "${value}": Soroban Symbol must be 1-${SOROBAN_SYMBOL_MAX_LENGTH} characters matching [a-zA-Z0-9_]`,
+    );
+  }
+  return value;
+}
 
 // Need to import WASM prover
 // In a real env, we'd import this properly, assuming it's available as @stellar-did-credit/zk-wasm
@@ -1205,6 +1228,9 @@ export class StellarDIDCreditSDK {
     if (vcHash.length !== 32) {
       throw new Error("vcHash must be exactly 32 bytes");
     }
+    if (type !== undefined) {
+      validateSorobanSymbol(type, "credential type");
+    }
 
     const server = this.server;
     const contract = new Contract(this.config.identityOracleId);
@@ -1227,7 +1253,7 @@ export class StellarDIDCreditSDK {
           new Address(publicKey).toScVal(),
           new Address(subjectAddress).toScVal(),
           hashScVal,
-          nativeToScVal(type),
+          nativeToScVal(type, { type: "symbol" }),
         )
       : contract.call(
           "anchor_vc",
@@ -1298,6 +1324,9 @@ export class StellarDIDCreditSDK {
           "INVALID_VC_HASH",
           "Each vcHash must be exactly 32 bytes",
         );
+      }
+      if (entry.type !== undefined) {
+        validateSorobanSymbol(entry.type, "credential type");
       }
     }
 
@@ -3537,7 +3566,7 @@ export class StellarDIDCreditSDK {
             new Address(publicKey).toScVal(),
             new Address(entry.subject).toScVal(),
             nativeToScVal(new Uint8Array(entry.vcHash), { type: "bytes" }),
-            nativeToScVal(entry.type),
+            nativeToScVal(entry.type, { type: "symbol" }),
           )
         : contract.call(
             "anchor_vc",

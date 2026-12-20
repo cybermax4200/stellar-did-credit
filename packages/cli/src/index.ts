@@ -25,6 +25,7 @@ import {
 import {
   StellarDIDCreditSDK,
   scoringWeightsToScVal,
+  validateSorobanSymbol,
   type DisputeRecord,
   type VCRecord,
   type ScoringWeights,
@@ -1791,6 +1792,9 @@ Example:
     const upperAddr = subjectAddress.toUpperCase();
     assertStellarAddress("subject-address", upperAddr);
     const vcHash = parseVcHash(vcHashHex);
+    if (cmdOptions.type !== undefined) {
+      validateSorobanSymbol(cmdOptions.type, "credential type");
+    }
 
     if (cmdOptions.dryRun) {
       const contract = new Contract(config.identityOracleId!);
@@ -1801,7 +1805,7 @@ Example:
             new Address(keypair.publicKey()).toScVal(),
             new Address(upperAddr).toScVal(),
             hashScVal,
-            nativeToScVal(cmdOptions.type),
+            nativeToScVal(cmdOptions.type, { type: "symbol" }),
           )
         : contract.call(
             "anchor_vc",
