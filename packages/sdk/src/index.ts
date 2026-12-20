@@ -14,7 +14,57 @@ import {
 
 export const MIN_SCORE = 300;
 export const MAX_SCORE = 850;
+export const DEFAULT_SCORE_PROOF_VALIDITY_WINDOW_SECONDS = 3600;
 const BATCH_ANCHOR_MAX_SIZE = 10;
+
+/**
+ * Hashes a Stellar/Soroban address as full `ScVal::Address` XDR (including the
+ * 4-byte `SCV_ADDRESS` discriminant tag), matching
+ * `contracts/score-range-verifier::address_to_field` (`addr.clone().to_xdr(env)`).
+ */
+export function hashAddressScVal(address: string): Buffer {
+  return hash(nativeToScVal(address, { type: "address" }).toXDR());
+}
+
+/** Public inputs accepted by `score-range-verifier::verify_and_consume`. */
+export interface ScoreRangePublicInputsParams {
+  threshold: number;
+  subject: string;
+  creditOracleId: string;
+  scoreCommitment: Uint8Array;
+  snapshotLedger: number;
+  domainSeparator: Uint8Array;
+  currentTimestamp: number | bigint;
+  maxValidityWindow: number | bigint;
+}
+
+/**
+ * Encodes `ScoreRangePublicInputs` as a Soroban `ScVal::Map` with all 8
+ * `Symbol` keys in lexicographical order and explicit Soroban types.
+ */
+export function encodeScoreRangePublicInputs(
+  inputs: ScoreRangePublicInputsParams,
+): xdr.ScVal {
+  const entries: [string, xdr.ScVal][] = [
+    ["credit_oracle_id", new Address(inputs.creditOracleId).toScVal()],
+    ["current_timestamp", nativeToScVal(BigInt(inputs.currentTimestamp), { type: "u64" })],
+    ["domain_separator", nativeToScVal(Buffer.from(inputs.domainSeparator), { type: "bytes" })],
+    ["max_validity_window", nativeToScVal(BigInt(inputs.maxValidityWindow), { type: "u64" })],
+    ["score_commitment", nativeToScVal(Buffer.from(inputs.scoreCommitment), { type: "bytes" })],
+    ["snapshot_ledger", nativeToScVal(inputs.snapshotLedger, { type: "u32" })],
+    ["subject", new Address(inputs.subject).toScVal()],
+    ["threshold", nativeToScVal(inputs.threshold, { type: "u32" })],
+  ];
+  return xdr.ScVal.scvMap(
+    entries.map(
+      ([key, val]) =>
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol(key),
+          val,
+        }),
+    ),
+  );
+}
 
 // Need to import WASM prover
 // In a real env, we'd import this properly, assuming it's available as @stellar-did-credit/zk-wasm
@@ -3154,8 +3204,8 @@ export class StellarDIDCreditSDK {
     // Default simplified vcPoints logic (same as credit-oracle when decay is disabled)
     const vcPoints = Math.min(100, scoreRecord.vcCount * 20);
 
-    const subjectHash = hash(nativeToScVal(subjectAddress, { type: "address" }).address().toXDR());
-    const oracleHash = hash(nativeToScVal(this.config.creditOracleId, { type: "address" }).address().toXDR());
+    const subjectHash = hashAddressScVal(subjectAddress);
+    const oracleHash = hashAddressScVal(this.config.creditOracleId);
     const domainHash = hash(Buffer.from("stellar-did-credit::score-gt-threshold::v3"));
 
     // The scoring inputs shared by the prover and the commitment helper.
@@ -3224,7 +3274,11 @@ export class StellarDIDCreditSDK {
     subjectAddress: string,
     threshold: number,
     proof: Uint8Array,
-    verifierContractId: string
+    verifierContractId: string,
+    options?: {
+      currentTimestamp?: number | bigint;
+      maxValidityWindow?: number | bigint;
+    },
   ): Promise<boolean> {
     // Split the proof payload produced by generateScoreProof:
     //   bytes [0..proofLen)   — raw Groth16 proof (everything before the 68-byte trailer)
@@ -3241,6 +3295,10 @@ export class StellarDIDCreditSDK {
     const snapshotLedger = new DataView(proof.buffer, proof.byteOffset + proofLen + 32, 4).getUint32(0, false);
     const domainSeparator = proof.slice(proofLen + 36, proofLen + 68);
 
+    const currentTimestamp = options?.currentTimestamp ?? Math.floor(Date.now() / 1000);
+    const maxValidityWindow =
+      options?.maxValidityWindow ?? DEFAULT_SCORE_PROOF_VALIDITY_WINDOW_SECONDS;
+
     // Deterministic nonce: SHA-256(proof || subjectAddress || threshold_be)
     const thresholdBuf = Buffer.alloc(4);
     thresholdBuf.writeUInt32BE(threshold, 0);
@@ -3256,6 +3314,17 @@ export class StellarDIDCreditSDK {
     const accountData = await this.server.getAccount(publicKey);
     const sourceAccount = new Account(publicKey, accountData.sequenceNumber());
 
+    const publicInputsScVal = encodeScoreRangePublicInputs({
+      threshold,
+      subject: subjectAddress,
+      creditOracleId: this.config.creditOracleId,
+      scoreCommitment,
+      snapshotLedger,
+      domainSeparator,
+      currentTimestamp,
+      maxValidityWindow,
+    });
+
     const tx = new TransactionBuilder(sourceAccount, {
       fee: this.config.baseFee ?? BASE_FEE,
       networkPassphrase: this.config.networkPassphrase,
@@ -3265,17 +3334,7 @@ export class StellarDIDCreditSDK {
           "verify_and_consume",
           new Address(publicKey).toScVal(),
           nativeToScVal(Buffer.from(rawProof), { type: "bytes" }),
-          nativeToScVal(
-            {
-              threshold: threshold,
-              subject: new Address(subjectAddress),
-              credit_oracle_id: new Address(this.config.creditOracleId),
-              score_commitment: scoreCommitment,
-              snapshot_ledger: snapshotLedger,
-              domain_separator: domainSeparator,
-            },
-            { type: "map" }
-          ),
+          publicInputsScVal,
           nativeToScVal(Buffer.from(nonce), { type: "bytes" }),
         ),
       )
@@ -3302,7 +3361,7 @@ export class StellarDIDCreditSDK {
       (submissionResponse) => new Error(`Submission failed: ${submissionResponse.errorResult}`),
     );
 
-    await waitForTransactionConfirmation(
+    const confirmedTx = await waitForTransactionConfirmation(
       this.server,
       txHash,
       "verifyScoreProof",
@@ -3310,7 +3369,15 @@ export class StellarDIDCreditSDK {
       getTransactionPollIntervalMs(this.config),
     );
 
-    return true; // if confirmation passed
+    const retval = extractTransactionReturnValue(confirmedTx) ?? sim.result?.retval;
+    if (!retval) {
+      throw new Error("Missing return value from verify_and_consume");
+    }
+    const decoded = scValToNative(retval);
+    if (typeof decoded !== "boolean") {
+      throw new Error(`Unexpected verify_and_consume return type: ${typeof decoded}`);
+    }
+    return decoded;
   }
 
   /**
@@ -4311,13 +4378,40 @@ function toBuffer(value: unknown): Buffer {
   throw new Error("event data contains an invalid byte value");
 }
 
+function extractTransactionReturnValue(
+  txResult: unknown,
+): xdr.ScVal | undefined {
+  if (!txResult || typeof txResult !== "object") return undefined;
+  const record = txResult as {
+    returnValue?: xdr.ScVal;
+    resultMetaXdr?: xdr.TransactionMeta | string;
+  };
+  if (record.returnValue) {
+    return record.returnValue;
+  }
+  if (record.resultMetaXdr) {
+    try {
+      const meta =
+        typeof record.resultMetaXdr === "string"
+          ? xdr.TransactionMeta.fromXDR(record.resultMetaXdr, "base64")
+          : record.resultMetaXdr;
+      if (meta.switch() === 3) {
+        return meta.v3().sorobanMeta()?.returnValue() ?? undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 async function waitForTransactionConfirmation(
   server: SorobanRpc.Server,
   txHash: string,
   operationName: string,
   timeoutMs = 20_000,
   delayMs = 1000,
-): Promise<void> {
+): Promise<Awaited<ReturnType<SorobanRpc.Server["getTransaction"]>>> {
   const normalizedTimeoutMs = Number.isFinite(timeoutMs)
     ? Math.max(0, timeoutMs)
     : 30_000;
@@ -4352,7 +4446,7 @@ async function waitForTransactionConfirmation(
 
     switch (result.status as string) {
       case "SUCCESS":
-        return;
+        return result;
       case "FAILED": {
         const resultXdr = extractResultXdr(result);
         throw new SDKError(

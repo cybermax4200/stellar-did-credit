@@ -63,12 +63,14 @@ jest.mock("@stellar/stellar-sdk", () => ({
       persistent: () => "persistent",
       temporary: () => "temporary",
     },
+    ScMapEntry: jest.fn().mockImplementation((entry: unknown) => entry),
     ScVal: {
       scvVoid: () => ({ switch: () => "scvVoid" }),
       scvSymbol: (symbol: string) => ({
         toXDR: () => `symbol:${symbol}`,
       }),
       scvVec: (elements: unknown[]) => elements,
+      scvMap: (entries: unknown[]) => ({ type: "map", entries }),
       scvLedgerKeyContractInstance: () => ({ value: "ContractInstance" }),
     },
   },
@@ -103,6 +105,7 @@ jest.mock("@stellar/stellar-sdk", () => ({
   nativeToScVal: (value: unknown, options?: { type?: unknown }) => ({
     value,
     type: options?.type,
+    toXDR: () => Buffer.concat([Buffer.from([0, 0, 0, 18]), Buffer.from(String(value))]),
     address: () => ({
       toXDR: () => Buffer.from(String(value)),
     }),
@@ -3365,13 +3368,16 @@ describe("StellarDIDCreditSDK", () => {
     it("returns true on successful verification", async () => {
       mockGetAccount.mockResolvedValueOnce({ sequenceNumber: () => "123" });
       mockSimulateTransaction.mockResolvedValueOnce({
-        result: { retval: { value: null } },
+        result: { retval: { value: true } },
       });
       mockSendTransaction.mockResolvedValueOnce({
         status: "PENDING",
         hash: "tx-hash-verify",
       });
-      mockGetTransaction.mockResolvedValueOnce({ status: "SUCCESS" });
+      mockGetTransaction.mockResolvedValueOnce({
+        status: "SUCCESS",
+        returnValue: { value: true },
+      });
 
       // Proof payload must be at least 68 bytes (68-byte trailer minimum)
       const validProof = new Uint8Array(384 + 68); // 384-byte proof + 68-byte trailer
@@ -3385,6 +3391,32 @@ describe("StellarDIDCreditSDK", () => {
         "C_VERIFIER"
       );
       expect(result).toBe(true);
+    });
+
+    it("returns false when verify_and_consume confirms with Ok(false)", async () => {
+      mockGetAccount.mockResolvedValueOnce({ sequenceNumber: () => "123" });
+      mockSimulateTransaction.mockResolvedValueOnce({
+        result: { retval: { value: false } },
+      });
+      mockSendTransaction.mockResolvedValueOnce({
+        status: "PENDING",
+        hash: "tx-hash-verify-false",
+      });
+      mockGetTransaction.mockResolvedValueOnce({
+        status: "SUCCESS",
+        returnValue: { value: false },
+      });
+
+      const validProof = new Uint8Array(384 + 68);
+      const sdk = new StellarDIDCreditSDK(mockConfig);
+      const result = await sdk.verifyScoreProof(
+        { publicKey: () => subjectAddress } as unknown as Keypair,
+        subjectAddress,
+        600,
+        validProof,
+        "C_VERIFIER"
+      );
+      expect(result).toBe(false);
     });
 
     it("throws SDKError if proof payload is too short", async () => {
