@@ -6,6 +6,7 @@ This guide covers the planning, security, and operational requirements for deplo
 
 ## Table of contents
 
+- [Required deployment order](#required-deployment-order)
 - [Mainnet deployment workflow](#mainnet-deployment-workflow)
 - [Pre-deployment security checklist](#pre-deployment-security-checklist)
 - [Admin key ceremony](#admin-key-ceremony)
@@ -14,22 +15,44 @@ This guide covers the planning, security, and operational requirements for deplo
 - [Contract upgrade path](#contract-upgrade-path)
 - [Gas budget estimation and resource bounds](#gas-budget-estimation-and-resource-bounds)
 - [Monitoring and observability](#monitoring-and-observability)
-- [Post-deployment verification](#post-deployment-verification)
 - [Incident response](#incident-response)
+- [Post-deployment verification](#post-deployment-verification)
+- [Checklist for mainnet launch](#checklist-for-mainnet-launch)
+- [Resources](#resources)
 
 ---
 
 ## Required deployment order
 
-The deployment script (`scripts/deploy.sh`) now strictly enforces the deployment and wiring order natively. You no longer need to run configuration steps separately. The script guarantees the following sequence:
+The deployment script (`scripts/deploy.sh`) enforces deployment and wiring for four contracts: `credit-oracle`, `identity-oracle`, `revocation-registry`, and `governance`. The `score-range-verifier` is deployed separately after the Groth16 trusted setup because it requires production verification keys and the script does not deploy it.
 
-1. **Deploy CreditOracle** — The credit scoring contract. Sets admin and default scoring weights.
-2. **Deploy IdentityOracle** — The identity/credential contract. Sets admin only.
-3. **Deploy RevocationRegistry** — The global revocation registry. Sets admin only.
-4. **Initialize Contracts** — Calls `initialize` on all three contracts to securely set the admin state.
-5. **Call `set_revocation_registry` on IdentityOracle** — Passes the deployed RevocationRegistry contract address. The script validates that this step completes successfully. **Without this step, the protocol would silently ignore all global revocations and produce broken state.**
-6. **Call `set_identity_oracle` on CreditOracle** — Passes the deployed IdentityOracle contract address to enable live cross-contract VC count lookups.
-7. **Verify Deployment** — Automatically runs `scripts/verify-deployment.sh` to confirm proper network links.
+The script guarantees the following sequence:
+
+1. **Deploy CreditOracle** — The credit scoring contract.
+2. **Deploy IdentityOracle** — The identity and credential contract.
+3. **Deploy RevocationRegistry** — The global revocation registry.
+4. **Deploy Governance** — The contract that becomes the credit-oracle admin.
+5. **Initialize all four contracts** — Calls `initialize` with the configured admin. Governance is also initialized with `credit_oracle` and `quorum_required`.
+6. **Call `set_revocation_registry` on IdentityOracle** — Passes the deployed RevocationRegistry address. The identity oracle also calls `set_identity_oracle` on the registry so revocations forward subject state to the identity oracle. **Without this link, the protocol silently ignores global revocations and produces broken state.**
+7. **Call `set_identity_oracle` on CreditOracle** — Passes the deployed IdentityOracle address to enable live cross-contract VC count lookups.
+8. **Transfer CreditOracle admin to Governance** — The script calls `propose_new_admin` on CreditOracle with the Governance address, then calls `accept_oracle_admin` on Governance.
+9. **Verify deployment** — Runs `scripts/verify-deployment.sh` to confirm the revocation/identity links and that Governance is the credit-oracle admin.
+10. **Deploy and initialize `score-range-verifier` separately** — Complete the trusted setup prerequisite below, deploy the verifier WASM, call `initialize(admin, vk_hash, circuit_version)` with the current `CIRCUIT_VERSION = 3`, and record the verifier address in the deployment record.
+
+### Score-range-verifier deployment and trusted setup
+
+The threshold and tier verification keys embedded in `contracts/score-range-verifier/src/lib.rs` are fixed-seed development keys produced by `generate_vk`. The committed `zk/circuit/vk_ceremony.*` files and ceremony transcript are single-operator rehearsal artifacts, not production keys. Do not deploy the verifier for mainnet with those keys.
+
+Before deploying `score-range-verifier`:
+
+1. Run the Groth16 ceremony tooling described in [zk-trusted-setup.md](zk-trusted-setup.md) for both the threshold and tier circuits: initialize, collect independent contributions, apply a public beacon, run `ceremony verify`, and export each verification key.
+2. Replace both embedded verification keys in `contracts/score-range-verifier/src/lib.rs` with the exported threshold and tier keys. Regenerate proof fixtures that depend on the keys.
+3. If the circuit changed, bump `CIRCUIT_VERSION` (currently `3`) and the matching circuit domain separators, then regenerate proofs, keys, and fixtures. A verification key is valid only for the exact circuit that produced it.
+4. Have at least one independent party run `ceremony verify` against the published transcript and key files before accepting the keys for production.
+5. Build and deploy the verifier WASM, then call `initialize(admin, vk_hash, circuit_version)` with the production `vk_hash` and `circuit_version = 3`.
+6. Verify `get_admin`, `get_vk_hash`, `get_circuit_version`, and `get_tier_thresholds` return the expected values (`[600, 700, 800]` for the tiers).
+
+`score-range-verifier` does not expose an in-place `upgrade` entry point. If its verification key or circuit version must change, deploy a new verifier instance, initialize it, and update lenders and SDK consumers to the new contract ID.
 
 ### Revocation issuer authorization
 
@@ -63,6 +86,29 @@ stellar contract invoke \
   --network mainnet \
   -- get_identity_oracle
 # Should return the identity-oracle contract address, or "null" if not configured
+
+# Check that governance is the credit-oracle admin
+stellar contract invoke \
+  --id <CREDIT_ORACLE_ID> \
+  --network mainnet \
+  -- get_admin
+# Should return <GOVERNANCE_ID>
+
+# Check score-range-verifier configuration after its separate deployment
+stellar contract invoke \
+  --id <SCORE_RANGE_VERIFIER_ID> \
+  --network mainnet \
+  -- get_vk_hash
+stellar contract invoke \
+  --id <SCORE_RANGE_VERIFIER_ID> \
+  --network mainnet \
+  -- get_circuit_version
+# Should return 3
+stellar contract invoke \
+  --id <SCORE_RANGE_VERIFIER_ID> \
+  --network mainnet \
+  -- get_tier_thresholds
+# Should return [600, 700, 800]
 ```
 
 ## Mainnet deployment workflow
@@ -81,12 +127,13 @@ Treat mainnet deployment as a controlled operations exercise. The deployment ord
      `ADMIN=your_admin_key NETWORK=mainnet bash scripts/deploy.sh --resume`
    - The script is idempotent; it automatically skips already-deployed contracts and successfully-wired links if interrupted. If a wiring step fails, the script will exit immediately and print the failed step.
    - The script writes intermediate deployment addresses to `deployments.mainnet.json`.
+   - After the trusted setup is verified and both production verification keys are embedded, deploy and initialize `score-range-verifier` separately, then add its address to the deployment record.
 4. Monitor the live deployment.
-   - Record the three contract addresses, the admin account, and the WASM hashes in a protected runbook.
+   - Record all five contract addresses, the admin account, the verifier `vk_hash` and circuit version, and the WASM hashes in a protected runbook.
    - Register the initial issuers, feeders, and lenders only after the admin approval path has been verified.
 5. Verify the deployment.
    - Confirm the deployment file contains the expected contract addresses.
-   - Verify that contracts respond and that the admin and scoring weights are set as intended.
+   - Verify that all five contracts respond and that the admin, governance wiring, verifier configuration, and scoring weights are set as intended.
    - Watch for unusual score changes or failed contract calls during the first 24 hours.
 
 ### Multi-sig requirements for admin actions
@@ -134,7 +181,10 @@ If deployment or initialization produces the wrong state:
 - [ ] Initial scoring weights (vc: 40, tx: 30, repayment: 30) are ratified by governance or stakeholders
 - [ ] Timelock duration for weight changes (default 24h) is documented and agreed upon
 - [ ] Contract behavior is tested on testnet with production-like parameters for ≥ 2 weeks
-- [ ] All three contracts (identity-oracle, credit-oracle, revocation-registry) are deployed and initialized atomically
+- [ ] `identity-oracle`, `credit-oracle`, `revocation-registry`, and `governance` are deployed and initialized by `scripts/deploy.sh`
+- [ ] Revocation registry, identity oracle, and credit oracle wiring is verified, and governance is the credit-oracle admin
+- [ ] Threshold and tier Groth16 trusted setup ceremonies are complete, `ceremony verify` passes, and the production verification keys are embedded in `score-range-verifier`
+- [ ] `score-range-verifier` is deployed separately and initialized with the production `vk_hash` and `CIRCUIT_VERSION = 3`
 
 ### Operational readiness
 
@@ -151,7 +201,8 @@ If deployment or initialization produces the wrong state:
 - [ ] At least three independent teams have deployed and tested the contracts on testnet
 - [ ] Testnet contracts have been active for ≥ 2 weeks with realistic transaction volume
 - [ ] Issuer registration, VC anchoring, and score computation work end-to-end on testnet
-- [ ] Cross-contract calls (if Phase 3 is deployed) are tested under load
+- [ ] Cross-contract calls between identity-oracle, credit-oracle, revocation-registry, and governance are tested under load
+- [ ] Threshold and tier proofs verify on `score-range-verifier`, and replay protection rejects consumed proofs
 - [ ] Rollback or emergency pause procedures are documented
 - [ ] The `smoke-test` CI job (see below) is passing on `main` against the recorded testnet addresses
 
@@ -170,11 +221,13 @@ guards against a stale `deployments.testnet.json`. The job:
    respectively) to confirm it is actually live on testnet.
 4. Reports a PASS/FAIL/SKIP line per contract.
 
+The automated probe covers those three core contracts. Governance and `score-range-verifier` are verified separately during post-deployment checks because the script does not deploy the verifier.
+
 Because the Stellar testnet RPC can be rate-limited or briefly unavailable,
 each invocation has a timeout (`INVOKE_TIMEOUT_SECS`, default 30s) and the job
 itself is marked `continue-on-error: true` so a transient testnet outage never
 blocks the main CI pipeline. A red `smoke-test` run should still be treated as
-a signal to double-check `deployments.testnet.json` before relying on it â€”
+a signal to double-check `deployments.testnet.json` before relying on it —
 see `scripts/smoke-test-testnet.sh` for the underlying logic, which can also
 be run locally:
 
@@ -419,7 +472,7 @@ At least monthly, perform spot checks:
 
 ## Contract upgrade path
 
-Soroban contracts are immutable at the bytecode level, but can be upgraded in-place via the `upgrade(admin, new_wasm_hash)` function. This function replaces the contract's WASM code while preserving storage state (scores, issuers, feeders).
+Soroban contracts preserve their contract ID and storage state when their WASM bytecode is replaced. `credit-oracle` and `governance` expose `upgrade(admin, new_wasm_hash)`, while `identity-oracle` and `revocation-registry` expose `upgrade(new_wasm_hash)` and authorize the stored admin directly. `score-range-verifier` does not expose an in-place upgrade entry point; changing its verification key or circuit requires deploying a new verifier instance and updating consumers.
 
 ### When to upgrade
 
@@ -484,13 +537,17 @@ ipfs add target/wasm32-unknown-unknown/release/stellar_did_credit_oracle.wasm
 Using the admin key (hardware wallet or multi-sig):
 
 ```bash
+# credit-oracle and governance accept an explicit admin argument
 stellar contract invoke \
   --id <CONTRACT_ID> \
   --source-account admin \
   --network mainnet \
   -- upgrade \
+  --admin <ADMIN_ADDRESS> \
   --new_wasm_hash <SHA256_HASH>
 ```
+
+For `identity-oracle` and `revocation-registry`, omit `--admin`; those entry points read and authorize the stored admin.
 
 #### Step 5: Verify the upgrade
 
@@ -592,6 +649,20 @@ Running a live credit protocol requires continuous monitoring. Anomalies in scor
 - Revocation rate (revocations/day)
 - Batch revocation usage (% of revocations submitted via batch_revoke)
 
+**governance:**
+
+- Proposal creation, vote, execution, cancellation, and veto counts
+- Voter registrations, weight updates, and quorum configuration changes
+- Failed executions and timelock-related errors
+- Admin-transfer proposals and governance-as-credit-oracle-admin status
+
+**score-range-verifier:**
+
+- Threshold and tier proof verification success/failure rates
+- Malformed proof-length rejections and replay-rejection counts (`ProofAlreadyConsumed`)
+- Circuit-version mismatch or `vk_hash` configuration drift
+- Verification resource usage and failure rate by lender
+
 #### By user cohort
 
 Track these metrics **stratified by user segment** to catch segment-specific attacks or bugs:
@@ -611,6 +682,9 @@ Set up automated alerts for:
 | Score p50 drops/rises          | > 50 points per day    | Review weight changes; check for bugs    |
 | Contract call error rate rises | > 1% of calls          | Check gas cost or data size; review logs |
 | Lender repayment backlog grows | > 1000 pending records | Page on-call; investigate lender         |
+| Verifier failure rate spikes   | > 5% of proof attempts | Check proof version, VK, and lender inputs |
+| Verifier circuit version drift | Any mismatch           | Page on-call; stop relying on that verifier |
+| Governance execution failures  | Repeated failures      | Review proposal timelock and admin wiring |
 
 ### Logging and audit trail
 
@@ -620,6 +694,8 @@ Every admin action must be logged and auditable:
 - ✅ Weight change proposal: timestamp, old weights, new weights, admin address
 - ✅ Weight change application: timestamp, effective weights
 - ✅ Feeder/lender registration and deregistration
+- ✅ Governance proposal, vote, execution, cancellation, and veto records
+- ✅ Verifier initialization: admin, `vk_hash`, and circuit version
 - ✅ Contract upgrade: timestamp, old WASM hash, new WASM hash, admin address
 
 Logs should be stored in a tamper-evident system (write-once storage, or regularly signed log digests) so that you can audit the protocol's history after the fact.
@@ -648,6 +724,11 @@ Build or subscribe to a dashboard that displays:
    - Median score trend over time
    - Top 10 highest/lowest scores (anonymized)
 
+5. **Governance and proof health**
+   - Active proposals, voter turnout, and execution failures
+   - Threshold and tier proof verification rates
+   - Replay rejections and verifier circuit-version drift
+
 ---
 
 ## Incident response
@@ -675,16 +756,18 @@ Build or subscribe to a dashboard that displays:
 3. **Examine recent logs** — look for failed deployments, malicious upgrades, or storage corruption
 4. **If upgrade is the cause:**
    - Call `upgrade()` with a known-good previous WASM hash to rollback
+   - `score-range-verifier` has no in-place upgrade entry point; recover it by deploying a new verifier instance and updating consumers
    - Do NOT make further changes until you understand the root cause
 5. **Communicate** — announce the incident to issuers, feeders, and lenders via all channels
 6. **Post-mortem** — after recovery, hold a blameless post-mortem within 24 hours
 
-### P1 incident: Score computation error
+### P1 incident: Score computation or proof verification error
 
 **Symptoms:**
 
 - Scores computed for a cohort are incorrect (e.g., all VC scores are 0, or negative scores appear)
 - Users report inconsistent scores between two queries
+- Valid proofs fail verification, or `score-range-verifier` reports the wrong circuit version or verification-key hash
 
 **Steps:**
 
@@ -694,12 +777,14 @@ Build or subscribe to a dashboard that displays:
    - Is the bug in score computation (math error)?
    - Is the bug in feeder data (wrong TX stats)?
    - Is the bug in lender data (wrong repayment count)?
+   - Is the bug in `score-range-verifier` (wrong embedded VK, circuit version, or proof encoding)?
 4. **Assess impact:**
    - How many users are affected?
    - How long was the bug active?
    - What is the financial impact (money lent to users with wrong scores)?
 5. **Fix and verify:**
    - If the bug is in the contract: build a hotfix, test on testnet, upgrade on mainnet
+   - If the bug is in `score-range-verifier`: deploy a new verifier with the corrected production VK or circuit version and update lenders and SDK consumers
    - If the bug is in feeder/lender data: contact feeder/lender to correct the data
    - After fix, recompute affected scores and verify correctness
 6. **Communicate** — announce the bug, the fix, and the mitigation to affected users
@@ -737,7 +822,7 @@ Subject: [INCIDENT] stellar-did-credit - [SERVICE] - [DURATION]
 We are investigating an incident affecting the stellar-did-credit protocol.
 
 Severity: [P0 / P1 / P2 / P3]
-Service(s) affected: [identity-oracle / credit-oracle / revocation-registry / feeder / lender]
+Service(s) affected: [identity-oracle / credit-oracle / revocation-registry / governance / score-range-verifier / feeder / lender]
 Detected at: [TIMESTAMP]
 
 Symptom: [What users are experiencing]
@@ -769,12 +854,13 @@ After any P1 or P0 incident:
 
 Once the deployment completes, verify the live state before opening the protocol to production traffic.
 
-1. Confirm that the deployment artifact contains the expected contract addresses for the network in use.
+1. Confirm that the deployment artifact contains the expected addresses for all five contracts (`identity-oracle`, `credit-oracle`, `revocation-registry`, `governance`, and `score-range-verifier`) on the network in use.
 2. Verify that the admin account is the intended hardware wallet or multi-signature address, not the deployer key.
-3. Confirm the initial scoring weights are set to the agreed values and remain unchanged until the governance timelock completes.
-4. Check that the initial issuer, feeder, and lender registrations are present and that the owner/admin approval path is documented.
-5. Record the deployed contract IDs, admin address, and the initial WASM hashes in the operations runbook and distribute them to the on-call team.
-6. Keep monitoring and alerting active for the first 24 hours, because mainnet issues often surface immediately after launch.
+3. Confirm the initial scoring weights are set to the agreed values and remain unchanged until the governance timelock completes, and that governance is the stored credit-oracle admin.
+4. Confirm `score-range-verifier` was initialized with the production `vk_hash`, `CIRCUIT_VERSION = 3`, and tier thresholds `[600, 700, 800]`, and that the trusted setup transcript and both embedded verification keys were independently verified.
+5. Check that the initial issuer, feeder, and lender registrations are present and that the owner/admin approval path is documented.
+6. Record all five deployed contract IDs, the admin address, the verifier `vk_hash` and circuit version, and the initial WASM hashes in the operations runbook and distribute them to the on-call team.
+7. Keep monitoring and alerting active for the first 24 hours, because mainnet issues often surface immediately after launch.
 
 ---
 
@@ -792,10 +878,13 @@ Before going live, check every item:
 ### Deployment
 
 - [ ] Deployer and admin keys are different
-- [ ] All three contracts deploy successfully
+- [ ] `identity-oracle`, `credit-oracle`, `revocation-registry`, and `governance` deploy and initialize through `scripts/deploy.sh`
+- [ ] Governance is the stored credit-oracle admin, and the revocation/identity links are verified
+- [ ] Threshold and tier trusted setup ceremonies complete and pass independent `ceremony verify`; production verification keys are embedded in `score-range-verifier`
+- [ ] `score-range-verifier` deploys separately and is initialized with the production `vk_hash` and `CIRCUIT_VERSION = 3`
 - [ ] Initial scoring weights are set (vc: 40, tx: 30, repayment: 30)
 - [ ] Admin account is set correctly
-- [ ] Deployment addresses are recorded in a version control system
+- [ ] All five deployment addresses and the verifier configuration are recorded in a version control system
 
 ### Feeder and lender readiness
 
@@ -826,5 +915,7 @@ Before going live, check every item:
 - [Soroban Smart Contracts](https://developers.stellar.org/docs/smart-contracts)
 - [Stellar Testnet Status](https://status.stellar.org/)
 - [Scoring Specification](scoring-spec.md)
+- [ZK Circuit Specification](zk-spec.md)
+- [Groth16 Trusted Setup](zk-trusted-setup.md)
 - [DID Method Specification](did-spec.md)
 - [NIST Cybersecurity Framework](https://www.nist.gov/cyberframework)
