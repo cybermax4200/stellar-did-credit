@@ -1,6 +1,8 @@
 # Architecture Overview
 
-stellar-did-credit is a three-contract protocol on Stellar/Soroban that lets any wallet address build a verifiable, portable credit identity. An off-chain TypeScript SDK wraps the contracts for application developers. The contracts are fully independent — each can be upgraded or replaced without breaking the others — and communicate only through explicit cross-contract calls or off-chain coordination via the feeder role.
+stellar-did-credit is a five-contract protocol on Stellar/Soroban that lets any wallet address build a verifiable, portable credit identity. The five contracts are `identity-oracle`, `credit-oracle`, `revocation-registry`, `governance`, and `score-range-verifier`. Off-chain TypeScript packages wrap the contracts for application developers: the SDK, feeder, CLI, WASM prover, and an issuer example. The contracts are independently deployed and communicate only through explicit cross-contract calls or off-chain coordination via the feeder role.
+
+The repository also contains the `zk/circuit` arkworks Groth16 circuit, the `packages/zk-wasm` browser/Node prover, the `packages/sdk` TypeScript client, the `packages/feeder` indexer, the `packages/cli` operator tool, and the `packages/issuer-example` integration sample.
 
 ---
 
@@ -10,30 +12,52 @@ stellar-did-credit is a three-contract protocol on Stellar/Soroban that lets any
 graph TD
     CON_APP[Application / Lender UI]
     CON_SDK[TypeScript SDK]
+    CON_CLI[stellar-did CLI]
+    PKG_FEEDER[Feeder package]
+    PKG_ZKWASM[zk-wasm Prover]
+    ZK_CIRCUIT[zk/circuit]
 
-    SC_ID[identity-oracle\nCATORJPJ...]
-    SC_CR[credit-oracle\nCBMMX6GJ...]
-    SC_RV[revocation-registry\nCDNQLXKK...]
+    SC_ID[identity-oracle]
+    SC_CR[credit-oracle]
+    SC_RV[revocation-registry]
+    SC_GOV[governance]
+    SC_VER[score-range-verifier]
 
     OFF_FEEDER[Trusted Feeder\noff-chain indexer]
     OFF_ISSUER[Credential Issuer]
     OFF_SUBJECT[Subject / Wallet]
+    OFF_LENDER[Lender / Consumer]
 
     OFF_SUBJECT -->|anchor_did| SC_ID
     OFF_ISSUER  -->|anchor_vc| SC_ID
-    OFF_ISSUER  -->|revoke| SC_RV
-    SC_ID       -.->|mark_vc_revoked| SC_ID
+    OFF_ISSUER  -->|revoke / batch_revoke| SC_RV
+    SC_RV       -->|mark_vc_revoked| SC_ID
+    SC_ID       -->|is_revoked| SC_RV
 
-    OFF_FEEDER  -->|set_vc_count\nupdate_tx_stats| SC_CR
-    CON_APP     -->|record_repayment| SC_CR
-    CON_APP     -->|compute_score| SC_CR
-    SC_CR       -->|get_active_vc_count\n(if IdentityOracleId set)| SC_ID
-    SC_CR       -.->|read VcCount\n(if IdentityOracleId NOT set)| SC_CR
+    OFF_FEEDER  -->|update_tx_stats| SC_CR
+    OFF_FEEDER  -.->|set_vc_count (deprecated)| SC_CR
+    OFF_LENDER  -->|record_repayment| SC_CR
+    CON_APP     -->|compute_score / get_score| SC_CR
+    SC_CR       -->|get_active_vc_count / verify_vc| SC_ID
 
-    CON_SDK     -->|getScore\nisVerified\nanchorDID\nissueVC| SC_ID
-    CON_SDK     -->|getScore| SC_CR
+    SC_GOV      -->|propose_weights / apply_weights| SC_CR
+    OFF_LENDER  -->|verify_score_range / verify_score_tier| SC_VER
+
     CON_APP     --> CON_SDK
+    CON_CLI     --> CON_SDK
+    CON_SDK     -->|contract calls| SC_ID
+    CON_SDK     -->|contract calls| SC_CR
+    CON_SDK     -->|contract calls| SC_RV
+    CON_SDK     -->|governance calls| SC_GOV
+    CON_SDK     -->|verifyScoreProof| SC_VER
+    CON_SDK     -->|proof generation| PKG_ZKWASM
+    PKG_ZKWASM  -->|circuit artifacts| ZK_CIRCUIT
+    PKG_FEEDER  -->|event sync and updates| SC_CR
+    PKG_FEEDER  -->|event sync| SC_ID
+    PKG_FEEDER  -->|event sync| SC_RV
 ```
+
+The `score-range-verifier` verifies proofs against embedded verification keys and the supplied public inputs; it does not make a cross-contract call to `credit-oracle` at verification time. The `credit_oracle_id` public input binds the proof to the oracle deployment.
 
 ---
 
@@ -45,76 +69,98 @@ Stores decentralised identifiers (DIDs) and verifiable credential (VC) anchors f
 
 #### Admin setup
 
-The protocol admin must register each trusted issuer before that address can call `anchor_vc`. This is done through `register_issuer(admin, issuer)` on the identity-oracle contract; the admin can later revoke trust with `deregister_issuer`.
+The protocol admin must register each trusted issuer before that address can call `anchor_vc`. This is done through `register_issuer(issuer)` on the identity-oracle contract (the stored admin must authorize); the admin can later revoke trust with `deregister_issuer(issuer)`.
 
 **Key functions**
 
-| Function                                    | Caller   | Description                                                 |
-| ------------------------------------------- | -------- | ----------------------------------------------------------- |
-| `initialize(admin)`                         | deployer | Sets the contract administrator                             |
-| `set_revocation_registry(registry_id)`       | admin    | Links the revocation-registry contract (REQUIRED for cross-contract revocation checks) |
-| `get_revocation_registry()`                  | anyone   | Returns the linked revocation-registry address or `None`     |
-| `register_issuer(admin, issuer)`            | admin    | Whitelists a credential issuer                              |
-| `anchor_did(subject, did_doc_cid)`          | subject  | Stores an IPFS CID pointing to the subject's DID document   |
-| `anchor_vc(issuer, subject, vc_hash)`       | issuer   | Records a SHA-256 hash of an off-chain VC                   |
-| `mark_vc_revoked(issuer, subject, vc_hash)` | issuer   | Marks a specific VC as revoked                              |
-| `list_revoked_for_subject(subject)`         | anyone   | Returns the VC hashes revoked for a subject (local flags + linked registry) |
-| `is_verified(subject)`                      | anyone   | Returns true if the subject has at least one non-revoked VC |
-| `get_active_vc_count(subject)`              | anyone   | Returns the cached active VC count; seeded lazily from existing anchors and then maintained on `anchor_vc` / `mark_vc_revoked` |
-| `verify_vc(subject, vc_hash)`               | anyone   | Returns true if a specific VC exists and is not revoked     |
+| Function                                                | Caller   | Description                                                 |
+| ------------------------------------------------------- | -------- | ----------------------------------------------------------- |
+| `initialize(admin)`                                     | deployer | Sets the contract administrator                             |
+| `set_revocation_registry(registry_id)`                  | admin    | Links the revocation-registry contract and calls its `set_identity_oracle` (REQUIRED for cross-contract revocation checks) |
+| `get_revocation_registry()`                             | anyone   | Returns the linked revocation-registry address or `None`     |
+| `register_issuer(issuer)` / `deregister_issuer(issuer)` | admin    | Whitelists or removes a credential issuer                   |
+| `anchor_did(subject, did_doc_cid)`                      | subject  | Stores an IPFS CID pointing to the subject's DID document   |
+| `anchor_vc(issuer, subject, vc_hash)`                   | issuer   | Records a SHA-256 hash of an off-chain VC                   |
+| `anchor_vc_typed(issuer, subject, vc_hash, credential_type)` | issuer | Records a VC hash with a credential type label          |
+| `mark_vc_revoked(issuer, subject, vc_hash)`             | issuer   | Marks a specific VC as revoked                              |
+| `deactivate_did(subject)` / `deactivate_identity(subject)` | subject | Revokes active VCs and deactivates the subject; `_with_reason` variants emit a reason string |
+| `reactivate_identity(subject)`                          | subject  | Clears the deactivation flag; revoked VCs remain revoked    |
+| `get_did_document(subject)`                             | anyone   | Returns the anchored DID document CID, if any               |
+| `get_vc_details(subject)`                               | anyone   | Returns active VC records for credit scoring               |
+| `list_revoked_for_subject(subject)`                     | anyone   | Returns the VC hashes revoked for a subject (local flags + linked registry) |
+| `is_verified(subject)`                                  | anyone   | Returns true if the subject is active and has at least one non-revoked VC |
+| `get_active_vc_count(subject)`                          | anyone   | Returns the cached active VC count; seeded lazily from existing anchors and then maintained on `anchor_vc` / `mark_vc_revoked` |
+| `verify_vc(subject, vc_hash)` / `batch_verify_vc(...)`  | anyone   | Returns true if specific VCs exist and are not revoked      |
+| `set_issuer_tier(admin, issuer, weight_bps)`            | admin    | Sets an issuer trust multiplier in basis points             |
+| `pause()` / `unpause()`                                 | admin    | Stops or resumes write entrypoints                          |
+| `propose_new_admin(new_admin)` / `accept_admin(new_admin)` | admin / proposed admin | Two-step admin transfer                         |
+| `maintain_storage()` / `upgrade(new_wasm_hash)`         | admin    | Refreshes instance TTL / upgrades contract WASM             |
 
 **Storage layout**
 
-| Key                      | Type            | Description                                            |
-| ------------------------ | --------------- | ------------------------------------------------------ |
-| `Admin`                  | `Address`       | Instance storage — contract admin                      |
-| `TrustedIssuer(Address)` | `bool`          | Persistent — tombstone flag: `true` while a registered issuer is trusted, `false` once deregistered |
-| `IssuersIndex`           | `Vec<Address>`  | Persistent — append-only list of every address ever registered; `list_issuers()` filters this against `TrustedIssuer` |
-| `DIDDocument(Address)`   | `String`        | Persistent — IPFS CID of the subject's DID document    |
-| `VCAnchors(Address)`     | `Vec<VCRecord>` | Persistent — list of VC anchor records for a subject   |
-| `ActiveVCCount(Address)` | `u32`           | Persistent — cached count of active VC anchors for the subject |
-
-| `VCAnchors(Address)`     | `Vec<VCRecord>` | Persistent — list of VC anchor records for a subject   || `VCAnchors(Address)`     | `Vec<VCRecord>` | Persistent — list of VC anchor records for a subject   |
-| `RevocationRegistryId`   | `Address`       | Instance storage � linked revocation-registry contract address (optional, set via `set_revocation_registry`) |
+| Key                      | Type                    | Description                                            |
+| ------------------------ | ----------------------- | ------------------------------------------------------ |
+| `Admin`                  | `Address`               | Instance storage — contract admin                      |
+| `PendingAdmin`           | `Address`               | Instance storage — pending admin for two-step transfer |
+| `TrustedIssuer(Address)` | `bool`                  | Persistent — tombstone flag: `true` while a registered issuer is trusted, `false` once deregistered |
+| `IssuerIndex(u32)`       | `Address`               | Persistent — currently-trusted issuer list; `list_issuers()` reads `IssuerCount` entries |
+| `IssuerCount`            | `u32`                   | Persistent — number of currently-trusted issuers       |
+| `IssuerDelegate(Address, Address)` | `bool`         | Persistent — delegate authorization for an issuer      |
+| `DIDDocument(Address)`   | `String`                | Persistent — IPFS CID of the subject's DID document    |
+| `VCAnchors(Address)`     | `Vec<IdentityVCRecord>` | Persistent — list of VC anchor records for a subject   |
+| `ActiveVCCount(Address)` | `u32`                   | Persistent — cached count of active VC anchors for the subject |
+| `IssuerTier(Address)`    | `u32`                   | Persistent — issuer trust multiplier in basis points   |
+| `RevocationRegistryId`   | `Address`               | Instance storage — linked revocation-registry contract address (optional, set via `set_revocation_registry`) |
 
 ---
 
 ### credit-oracle
 
-Computes and stores a credit score (300–850) for any subject address. It relies on three data inputs: VC count (fed by a trusted feeder), transaction statistics (fed by a trusted feeder), and repayment history (recorded by trusted lenders). The scoring formula is deterministic and fully on-chain.
+Computes and stores a credit score (300–850) for any subject address. It combines three weighted components: VC strength, 30-day transaction activity, and repayment history. In the live path, `credit-oracle` resolves active credentials and issuer tiers directly from `identity-oracle` through `IdentityOracleId`; when no identity oracle is configured it falls back to a locally stored `VcList` or a feeder-cached `VcCount`. The scoring formula is deterministic and fully on-chain.
 
 **Key functions**
 
 | Function                                             | Caller   | Description                                        |
 | ---------------------------------------------------- | -------- | -------------------------------------------------- |
 | `initialize(admin)`                                  | deployer | Sets admin and default scoring weights (40/30/30)  |
-| `register_feeder(admin, feeder)`                     | admin    | Whitelists a data feeder                           |
-| `register_lender(admin, lender)`                     | admin    | Whitelists a lender                                |
-| `set_vc_count(feeder, subject, count)`               | feeder   | Caches the subject's VC count from identity-oracle |
-| `update_tx_stats(feeder, subject, stats)`            | feeder   | Updates 30-day transaction volume and count        |
-| `record_repayment(lender, subject, amount, on_time)` | lender   | Records a repayment event; current v1 behavior does not verify a real loan relationship and should be treated as a lender attestation rather than proof of disbursement |
+| `set_identity_oracle(admin, identity_oracle_id)`     | admin    | Links `identity-oracle` for live cross-contract VC scoring |
+| `get_identity_oracle()`                              | anyone   | Returns the linked identity-oracle address, if any |
+| `register_feeder(admin, feeder)` / `deregister_feeder(admin, feeder)` | admin | Whitelists or removes a data feeder |
+| `register_lender(admin, lender)` / `deregister_lender(admin, lender)` | admin | Whitelists or removes a lender |
+| `set_vc_count(feeder, subject, count)`               | feeder   | **Deprecated.** Caches the subject's VC count for the legacy fallback path; ignored when an identity oracle is configured |
+| `update_tx_stats(feeder, subject, stats)` / `batch_update_tx_stats(...)` | feeder | Updates 30-day transaction volume, count, and counterparties |
+| `record_repayment(lender, subject, amount, on_time)` / `batch_record_repayments(...)` | lender | Records repayment events; current v1 behavior does not verify a real loan relationship and should be treated as a lender attestation rather than proof of disbursement |
 | `compute_score(subject)`                             | anyone   | Runs the scoring formula and persists the result and bounded history |
-| `get_score(subject)`                                 | anyone   | Returns the last computed ScoreRecord              |
-| `get_score_history(subject)`                         | anyone   | Returns up to six score snapshots, oldest first     |
-| `update_weights(weights)`                            | admin    | Changes scoring weights (must sum to 100)          |
+| `get_score(subject)` / `get_score_history(subject)`  | anyone   | Returns the last computed `ScoreRecord` or up to six snapshots, oldest first |
+| `is_score_expired(subject, max_age_seconds)`         | anyone   | Reports whether the stored score is older than the supplied age |
+| `propose_weights(weights)`                           | admin    | Queues scoring weights (must sum to 100) behind the 24-hour timelock |
+| `apply_weights()`                                    | anyone   | Applies pending weights once the timelock expires       |
+| `get_pending_weights()` / `get_scoring_weights()`    | anyone   | Reads pending or active scoring weights                 |
 | `flag_score_input(subject, input_key, reason)`       | subject  | Files a dispute against a specific score input     |
-| `resolve_dispute(subject, input_key, accepted)`      | admin    | Accepts or rejects a pending dispute               |
-| `get_dispute(subject, input_key)`                    | anyone   | Returns a dispute record or None                   |
-| `list_disputes(subject)`                             | anyone   | Lists all dispute records for a subject            |
+| `resolve_dispute(subject, input_key, accepted)` / `expire_dispute(...)` | admin / anyone | Accepts, rejects, or expires a pending dispute |
+| `get_dispute(subject, input_key)` / `list_disputes(subject)` | anyone | Returns dispute records for a subject |
+| `set_compute_cooldown_ledgers(admin, ledgers)`       | admin    | Sets the per-subject score recomputation cooldown |
+| `pause(admin)` / `unpause(admin)`                    | admin    | Stops or resumes write entrypoints                 |
+| `propose_new_admin(new_admin)` / `accept_admin(new_admin)` | admin / proposed admin | Two-step admin transfer |
+| `maintain_storage()` / `upgrade(admin, new_wasm_hash)` | admin  | Refreshes instance TTL / upgrades contract WASM    |
 
 **Storage layout**
 
 | Key                        | Type              | Description                                       |
 | -------------------------- | ----------------- | ------------------------------------------------- |
-| `Admin`                    | `Address`         | Instance storage — contract admin                 |
-| `Config`                   | `ScoringWeights`  | Instance storage — vc/tx/repayment weights        |
+| `Admin` / `PendingAdmin`   | `Address`         | Instance storage — contract admin and pending transfer target |
+| `Config`                   | `ScoringWeights`  | Instance storage — active vc/tx/repayment weights |
+| `PendingWeights` / `PendingWeightsEffectiveLedger` | `ScoringWeights` / `u32` | Instance storage — queued weights and timelock ledger |
+| `IdentityOracleId`         | `Address`         | Instance storage — linked identity-oracle address |
 | `TrustedFeeder(Address)`   | `bool`            | Persistent — registered feeder flag               |
 | `TrustedLender(Address)`   | `bool`            | Persistent — registered lender flag               |
-| `TxStats(Address)`         | `TxStats`         | Persistent — 30-day tx volume and count           |
-| `RepaymentRecord(Address)` | `RepaymentRecord` | Persistent — on-time and total repayment counts   |
-| `VcCount(Address)`         | `u32`             | Persistent — cached VC count from identity-oracle |
+| `TxStats(Address)`         | `TxStats`         | Persistent — 30-day tx volume, count, and counterparties |
+| `RepaymentRecord(Address)` | `RepaymentRecord` | Persistent — on-time, total, and volume repayment data |
+| `VcCount(Address)`         | `u32`             | Persistent — deprecated cached VC count for the fallback path |
+| `VcList(Address)`          | `Vec<VcEntry>`    | Persistent — locally stored VC list for the legacy fallback path |
 | `Score(Address)`           | `ScoreRecord`     | Persistent — last computed score with metadata    |
 | `ScoreHistory(Address)`    | `Vec<HistoricalScore>` | Persistent — last six scores with ledger and timestamp |
+| `Dispute(Address, Symbol)` / `DisputeBond(Address, Symbol)` | `DisputeRecord` / `DisputeBondRecord` | Persistent — dispute state and escrowed bond |
 
 ---
 
@@ -127,29 +173,123 @@ A minimal, standalone registry that maps VC hashes to their revocation status. I
 | Function                          | Caller   | Description                                   |
 | --------------------------------- | -------- | --------------------------------------------- |
 | `initialize(admin)`               | deployer | Sets the contract administrator               |
+| `set_identity_oracle(identity_oracle_id)` | admin | Links the identity oracle used for issuer trust and `mark_vc_revoked` forwarding |
 | `revoke(issuer, subject, vc_hash)` | issuer   | Marks a VC hash as revoked with reason `0` (Unspecified); forwards `subject` to the linked identity-oracle |
 | `revoke_with_reason(issuer, subject, vc_hash, reason)` | issuer | Records a standard revocation reason code (`0`–`4`) and emits it in the `Revoked` event |
-| `get_revocation_reason(vc_hash)` | anyone | Returns the recorded reason code (`0` for legacy revoked entries), or `None` if the VC is not revoked |
-| `batch_revoke(issuer, vc_hashes)` | issuer   | Revokes multiple VC hashes in one transaction (issuer authority enforced per `vc_hash`) |
-
+| `batch_revoke(issuer, vc_hashes)` | issuer   | Revokes multiple VC hashes in one transaction with reason `0` (issuer authority enforced per `vc_hash`) |
+| `batch_revoke_with_subjects(issuer, entries)` | issuer | Batch revocation with per-entry subject and reason codes; forwards each entry to the linked identity-oracle |
 | `is_revoked(vc_hash)`             | anyone   | Returns true if the hash has been revoked     |
+| `get_revocation_record(vc_hash)` / `get_revocation_reason(vc_hash)` | anyone | Returns the revoking issuer or recorded reason code |
+| `get_revocation_count(issuer)` / `list_revoked_for_issuer(issuer, cursor, limit)` | anyone | Returns paginated revocations for an issuer |
+| `set_batch_limit(admin, limit)`   | admin    | Sets the maximum batch size                      |
+| `pause()` / `unpause(admin)`      | admin    | Stops or resumes write entrypoints               |
+| `propose_new_admin(new_admin)` / `accept_admin(new_admin)` | admin / proposed admin | Two-step admin transfer |
+| `maintain_storage()` / `upgrade(new_wasm_hash)` | admin | Refreshes instance TTL / upgrades contract WASM |
+
+Revocation reason codes follow the standard enum in the contract: `0` Unspecified, `1` KeyCompromise, `2` AffiliationChanged, `3` Superseded, and `4` CessationOfOperation.
 
 **Storage layout**
 
 | Key                      | Type      | Description                                 |
 | ------------------------ | --------- | ------------------------------------------- |
-| `Admin`                  | `Address` | Instance storage — contract admin           |
+| `Admin` / `PendingAdmin` | `Address` | Instance storage — contract admin and pending transfer target |
+| `IdentityOracleId`       | `Address` | Instance storage — linked identity-oracle contract |
+| `BatchLimit` / `Paused`  | `u32` / `bool` | Instance storage — batch cap and pause flag |
 | `Status(BytesN<32>)`     | `bool`    | Persistent — revocation flag for a VC hash  |
 | `RegisteredVCIssuer(BytesN<32>)` | `Address` | Persistent — authority that is allowed to revoke this hash (first issuer wins) |
 | `IssuerOfVC(BytesN<32>)` | `Address` | Persistent — which issuer performed the latest revoke call for this hash |
 | `RevocationReason(BytesN<32>)` | `u32` | Persistent — standard reason code for the revocation (`0` Unspecified through `4` Cessation of Operation) |
+| `IssuerRevokedCount(Address)` / `IssuerRevokedIndex(Address, u32)` | `u32` / `BytesN<32>` | Persistent — paginated per-issuer revocation index |
 
+---
+
+### governance
+
+Controls changes to `credit-oracle` scoring weights through weighted community voting and acts as the `credit-oracle` admin. The contract stores registered voter weights, proposal records, quorum settings, execution delays, and an optional emergency guardian. A passed proposal queues weights on `credit-oracle` via `propose_weights`; after the credit-oracle's 24-hour timelock, anyone can call `apply_weights` to finalize them.
+
+**Key functions**
+
+| Function | Caller | Description |
+| -------- | ------ | ----------- |
+| `initialize(admin, credit_oracle, quorum_required)` | deployer | Stores admin, target credit-oracle, and initial quorum |
+| `register_voter(voter, weight)` / `batch_register_voters(entries)` | admin | Registers voter weights |
+| `update_voter_weight(voter, weight)` / `deregister_voter(voter)` | admin | Updates or removes voter weight |
+| `create_proposal(proposer, weights, voting_period_ledgers, execution_delay_ledgers, metadata_cid)` | registered proposer | Creates a weight-change proposal and returns its ID |
+| `vote(voter, proposal_id, vote_for, vote_weight)` | registered voter | Casts vote weight on an open proposal |
+| `execute(proposal_id)` | anyone | Executes a passed proposal after the voting period and execution delay; calls `credit-oracle.propose_weights` |
+| `apply_weights()` | anyone | Calls `credit-oracle.apply_weights` after its timelock expires |
+| `accept_oracle_admin()` | governance (authorized by admin) | Accepts the pending `credit-oracle` admin role |
+| `set_quorum(admin, quorum_required)` / `set_quorum_percent(admin, percent)` / `set_quorum_bps(admin, quorum_bps)` | admin | Configures quorum rules |
+| `set_guardian(admin, guardian)` / `emergency_veto(guardian, proposal_id, reason)` | admin / guardian | Designates the emergency guardian or vetoes a proposal |
+| `cancel_proposal(canceller, proposal_id)` | proposer or admin | Cancels an unexecuted proposal |
+| `set_min_voting_period` / `set_min_execution_delay` / `set_min_proposer_weight` | admin | Configures anti-spam minimums for new proposals |
+| `pause(admin)` / `unpause(admin)` / `propose_new_admin(admin, new_admin)` / `accept_admin(new_admin)` | admin / proposed admin | Pause control and two-step admin transfer |
+| `maintain_storage()` / `upgrade(admin, new_wasm_hash)` | admin | Refreshes instance TTL / upgrades contract WASM |
+
+**Storage layout**
+
+| Key | Type | Description |
+| --- | ---- | ----------- |
+| `Admin` / `PendingAdmin` / `Guardian` | `Address` | Instance storage — admin, pending admin, and optional emergency guardian |
+| `CreditOracle` | `Address` | Instance storage — governed credit-oracle contract |
+| `QuorumRequired` / `QuorumPercent` / `QuorumBps` | `i128` / `u32` / `u32` | Instance storage — quorum configuration |
+| `MinVotingPeriod` / `MinExecutionDelay` / `MinProposerWeight` | `u32` / `u32` / `i128` | Instance storage — anti-spam minimums |
+| `Proposal(u64)` / `Proposer(u64)` / `VetoReason(u64)` | `GovernanceProposal` / `Address` / `String` | Persistent — proposal data and veto metadata |
+| `VoterWeight(Address)` / `VoteWeightUsed(u64, Address)` / `TotalRegisteredWeight` | `i128` | Persistent — voter weights and usage tracking |
+
+---
+
+### score-range-verifier
+
+Verifies Groth16 proofs over BLS12-381 (CAP-0059) for score-threshold and score-tier statements. Read-only verification (`verify_score_range`, `verify_score_tier`) does not mutate state; the stateful variants (`verify_and_consume`, `verify_tier_and_consume`) record a persistent replay-protection hash keyed by proof, public inputs, and nonce. The contract embeds two verification keys generated from `zk/circuit` (threshold and tier). The currently committed keys are development fixed-seed keys and must be replaced with trusted-setup output before mainnet (see `docs/zk-trusted-setup.md`).
+
+**Key functions**
+
+| Function | Caller | Description |
+| -------- | ------ | ----------- |
+| `initialize(admin, vk_hash, circuit_version)` | deployer/admin | Stores admin, VK hash, and circuit version (currently `CIRCUIT_VERSION = 3`); emits `Init` |
+| `verify_score_range(proof, public_inputs) -> bool` | anyone | Verifies a 384-byte threshold proof against the embedded threshold VK |
+| `verify_and_consume(consumer, proof, public_inputs, nonce) -> Result<bool, _>` | consumer | Verifies a threshold proof and records a replay-protection hash |
+| `verify_score_tier(proof, public_inputs) -> u32` | anyone | Verifies a tier proof; returns `1` Bronze, `2` Silver, `3` Gold, or `0` when invalid |
+| `verify_tier_and_consume(consumer, proof, public_inputs, nonce) -> Result<u32, _>` | consumer | Stateful tier verification with replay protection |
+| `get_tier_thresholds()` | anyone | Returns `[600, 700, 800]` |
+| `get_vk_hash()` / `get_circuit_version()` / `get_admin()` | anyone | Read stored configuration |
+
+**Proof and public-input layout**
+
+- Proof encoding: 384 bytes uncompressed BLS12-381 — `A` (G1, 96 bytes) || `B` (G2, 192 bytes) || `C` (G1, 96 bytes).
+- Public inputs (8, in circuit order): `threshold` (or `tier_level`), `subject`, `credit_oracle_id`, `score_commitment`, `snapshot_ledger`, `domain_separator`, `current_timestamp`, `max_validity_window`.
+- `Address` public inputs are encoded as the SHA-256 of their XDR bytes; integers are 32-byte big-endian field elements.
+- `score_commitment` is the Poseidon commitment defined in `docs/zk-spec.md` (11 score fields plus blinding, domain `sdc::score-commit::v3`).
+
+**Storage layout**
+
+| Key | Type | Description |
+| --- | ---- | ----------- |
+| `Admin` | `Address` | Instance storage — contract admin |
+| `VkHash` | `BytesN<32>` | Instance storage — hash of the embedded verification key |
+| `CircuitVersion` | `u32` | Instance storage — must equal `CIRCUIT_VERSION` (`3`) |
+| `ConsumedProof(BytesN<32>)` | `bool` | Persistent — replay-protection marker for consumed proofs |
+
+---
+
+## Packages and tooling
+
+| Package / path | Purpose |
+| -------------- | ------- |
+| `contracts/credit-oracle-types` | Shared Soroban types such as `ScoringWeights`, `IdentityVCRecord`, and `CredentialType` used across contracts. |
+| `zk/circuit` | arkworks R1CS circuit for the v3 scoring formula, Poseidon commitment, `ScoreCircuit` (threshold), and `ScoreTierCircuit` (tier bands), plus key-generation and benchmark binaries. |
+| `packages/zk-wasm` | WASM Groth16 prover for browsers and Node.js, including Web Worker wrappers (`generateScoreProofAsync`, `generateTierProofAsync`, `computeScoreCommitmentAsync`). Produces 384-byte proofs. |
+| `packages/sdk` | TypeScript SDK for contract calls, score reads, governance, event subscriptions, and proof generation/verification (`generateScoreProof`, `verifyScoreProof`). |
+| `packages/feeder` | Off-chain indexer/feeder that polls events, updates transaction stats, and optionally submits the deprecated `set_vc_count` fallback. |
+| `packages/cli` | `stellar-did` command-line tool for protocol operations, including `prove-score` and governance commands. |
+| `packages/issuer-example` | Example issuer integration showing credential anchoring and revocation flows. |
 
 ---
 
 ## Admin Transfer Two-Step Flow
 
-All three contracts (`identity-oracle`, `credit-oracle`, and `revocation-registry`) use a two-step process to transfer the `Admin` role to a new address. This design ensures that the contract never ends up in an unrecoverable state if an incorrect admin address is accidentally proposed (e.g., a typo in the address, or an address the user doesn't possess the private key for).
+The `identity-oracle`, `credit-oracle`, `revocation-registry`, and `governance` contracts use a two-step process to transfer the `Admin` role to a new address. This design ensures that the contract never ends up in an unrecoverable state if an incorrect admin address is accidentally proposed (e.g., a typo in the address, or an address the user doesn't possess the private key for). The `score-range-verifier` stores a single admin address set at initialization and does not currently expose an admin-transfer entrypoint.
 
 ### Flow Mechanics
 
@@ -190,18 +330,15 @@ env.storage().instance().extend_ttl(INSTANCE_BUMP_THRESHOLD, INSTANCE_BUMP_AMOUN
 
 ### Covered functions
 
-All three contracts apply this pattern in `initialize` and every admin-gated function:
+All five contracts extend instance storage during `initialize`. The four operational contracts (`identity-oracle`, `credit-oracle`, `revocation-registry`, and `governance`) also refresh the instance TTL on their mutating entrypoints and expose an admin-gated `maintain_storage` entrypoint:
 
-**identity-oracle**
-- `initialize`, `register_issuer`, `deregister_issuer`, `upgrade`
+- **identity-oracle**: issuer and delegate management, DID/VC mutations, deactivation/reactivation, pause control, admin transfer, `upgrade`, and `maintain_storage`
+- **credit-oracle**: feeder/lender registration, tx/repayment updates, weight proposal/application, disputes, cooldown/configuration changes, pause control, admin transfer, `upgrade`, and `maintain_storage`
+- **revocation-registry**: revocation entrypoints, batch-limit/oracle configuration, pause control, admin transfer, `upgrade`, and `maintain_storage`
+- **governance**: voter management, proposal creation/voting/execution, weight application, configuration changes, pause control, admin transfer, `upgrade`, and `maintain_storage`
+- **score-range-verifier**: `initialize` bumps the instance TTL; `verify_and_consume` and `verify_tier_and_consume` extend the persistent replay-protection entry
 
-**credit-oracle**
-- `initialize`, `register_feeder`, `deregister_feeder`, `register_lender`, `deregister_lender`, `propose_weights`, `upgrade`
-
-**revocation-registry**
-- `initialize`, `upgrade`
-
-Non-admin functions such as `anchor_did`, `anchor_vc`, `compute_score`, `revoke`, etc. touch only persistent storage and do not need to extend the instance TTL. If the contract is not called by an admin for an extended period, anyone can call any of the covered admin-gated functions (with admin authentication) to refresh the TTL.
+Non-admin functions such as `anchor_did`, `anchor_vc`, `compute_score`, and `revoke` primarily touch persistent storage and extend those persistent entries on write. If a contract is idle, its admin can call `maintain_storage` (where available) to refresh the instance TTL.
 
 > **Full treatment:** The [Epoch Model](epoch-model.md) document covers TTL management in depth — what each function bumps, what gets invalidated on expiry, and how to maintain liveness. It also explains related ledger-based mechanisms (compute cooldown, weight timelock, score staleness) that are not covered here.
 
@@ -226,7 +363,7 @@ sequenceDiagram
         CreditOracle->>IdentityOracle: is_deactivated(subject)
         IdentityOracle-->>CreditOracle: is_deactivated: bool
         CreditOracle->>IdentityOracle: get_vc_details(subject)
-        IdentityOracle-->>CreditOracle: Vec<VCRecord> (active only)
+        IdentityOracle-->>CreditOracle: Vec<IdentityVCRecord> (active only)
         loop each active VC
             CreditOracle->>IdentityOracle: verify_vc(subject, record.vc_hash)
             IdentityOracle-->>CreditOracle: is_verified: bool
@@ -234,7 +371,7 @@ sequenceDiagram
             IdentityOracle-->>CreditOracle: issuer_tier_bps (default 100)
             CreditOracle->>IdentityOracle: get_vc_credential_type(subject, record.vc_hash)
             IdentityOracle-->>CreditOracle: credential_type: Symbol
-            CreditOracle->>CreditOracle: lookup get_credential_type_weight(credential_type)
+            CreditOracle->>CreditOracle: lookup get_vc_type_weight(credential_type)
             opt Recency decay enabled
                 CreditOracle->>CreditOracle: apply decay multiplier (record.anchored_at)
             end
@@ -258,12 +395,12 @@ sequenceDiagram
 If `IdentityOracleId` is configured, `compute_score` dynamically queries the target contract via `env.invoke_contract`:
 
 1. **Deactivation Check**: `is_deactivated(subject)` is called first. If the subject's identity has been deactivated, score computation immediately terminates and returns `MIN_SCORE` (300).
-2. **VC Details Retrieval**: `get_vc_details(subject)` retrieves all active `VCRecord` items for the subject.
+2. **VC Details Retrieval**: `get_vc_details(subject)` retrieves all active `IdentityVCRecord` items for the subject.
 3. **Verification & Weight Resolution**:
    - `verify_vc(subject, vc_hash)` verifies non-revocation against the active registry.
    - `get_issuer_tier(record.issuer)` fetches the issuer tier basis points (`issuer_tier_bps`).
    - `get_vc_credential_type(subject, vc_hash)` resolves the credential type symbol (e.g., `kyc`, `generic`).
-   - `credit-oracle` looks up `get_credential_type_weight(credential_type)` from its own local instance storage.
+   - `credit-oracle` looks up `get_vc_type_weight(credential_type)` from its local storage.
    - If recency decay is enabled, age decay is applied based on `record.anchored_at`.
 4. **Point Aggregation**: Weighted VC points are summed and clamped to the 100-point VC ceiling before combining with transaction and repayment history.
 
@@ -287,26 +424,32 @@ To migrate a deployment from the cached fallback path to the live cross-contract
 3. **Deprecate Feeder Input**: The trusted feeder should stop calling `set_vc_count`. Any further updates via `set_vc_count` will be successfully written to persistent storage but entirely ignored by `compute_score`.
 4. **Failure Caveat**: There is no automatic fallback if the cross-contract call fails. If the configured `IdentityOracleId` points to an invalid contract or one that doesn't implement the required interface, the `compute_score` transaction will unconditionally fail.
 
+### Other cross-contract links
+
+- **Revocation**: `revocation-registry` forwards each revocation to `identity-oracle.mark_vc_revoked` when an identity oracle is linked via `set_identity_oracle`. Linking through `identity-oracle.set_revocation_registry` performs that registry-side wiring as part of the call.
+- **Governance**: `governance.execute` calls `credit-oracle.propose_weights`; `governance.apply_weights` calls `credit-oracle.apply_weights` after the timelock. `governance.accept_oracle_admin` accepts the pending credit-oracle admin role.
+- **ZK verification**: `score-range-verifier` does not call `credit-oracle`; it verifies the proof against its embedded VK and the supplied public inputs, including `credit_oracle_id` and `score_commitment`.
+
 ---
 
 ## TTL management
 
-Soroban persistent and instance storage entries have a time-to-live (TTL) measured in ledgers. If an entry's TTL expires, the entry is **archived** (removed from storage). To prevent data loss, all three contracts proactively extend TTLs on every write and provide an admin-only `maintain_storage` function for passive maintenance.
+Soroban persistent and instance storage entries have a time-to-live (TTL) measured in ledgers. If an entry's TTL expires, the entry is **archived** (removed from storage). To prevent data loss, the contracts proactively extend TTLs on writes, and `identity-oracle`, `credit-oracle`, `revocation-registry`, and `governance` provide an admin-only `maintain_storage` function for passive maintenance.
 
 ### Strategy: hybrid (automatic + maintenance)
 
 1. **Automatic extension on every write** — whenever a contract writes to persistent storage (`set`), it immediately calls `extend_ttl` on that entry. This ensures actively-used data stays alive without any external coordination.
 
-2. **`maintain_storage` admin function** — extends instance storage TTL (Admin, Config, PendingWeights). Can be called periodically by a cron job or manually to protect a contract whose configuration rarely changes.
+2. **`maintain_storage` admin function** — extends the contract's instance storage TTL. It can be called periodically by a cron job or manually to protect a contract whose configuration rarely changes.
 
 ### TTL constants
 
-| Constant               | Value       | Approximate real time | Scope          |
-| ---------------------- | ----------- | --------------------- | -------------- |
-| `INST_TTL_THRESHOLD`   | 120 960     | ~7 days               | Instance       |
-| `INST_TTL_EXTEND`      | 6 307 200   | ~1 year               | Instance       |
-| `PERS_TTL_THRESHOLD`   | 120 960     | ~7 days               | Persistent     |
-| `PERS_TTL_EXTEND`      | 518 400     | ~30 days              | Persistent     |
+| Constant                    | Value       | Approximate real time | Scope          |
+| --------------------------- | ----------- | --------------------- | -------------- |
+| `INSTANCE_BUMP_THRESHOLD`   | 5 000       | ~7 hours              | Instance       |
+| `INSTANCE_BUMP_AMOUNT`      | 500 000     | ~29 days              | Instance       |
+| `PERS_TTL_THRESHOLD`        | 120 960     | ~7 days               | Persistent     |
+| `PERS_TTL_EXTEND`           | 518 400     | ~30 days              | Persistent     |
 
 > Ledger time is calculated at ≈5 s/ledger (Stellar network average).
 
@@ -321,6 +464,8 @@ Soroban persistent and instance storage entries have a time-to-live (TTL) measur
 | `anchor_did`       | `DIDDocument(subject)`            |
 | `anchor_vc`        | `VCAnchors(subject)`              |
 | `mark_vc_revoked`  | `VCAnchors(subject)`              |
+| `deactivate_did` / `deactivate_identity` | `VCAnchors(subject)`, `ActiveVCCount(subject)` |
+| `reactivate_identity` | `Deactivated(subject)` removed; `LastStateChange(subject)` updated |
 | `maintain_storage` | Instance storage                  |
 
 **credit-oracle**
@@ -332,7 +477,8 @@ Soroban persistent and instance storage entries have a time-to-live (TTL) measur
 | `register_lender`    | `TrustedLender(lender)`                     |
 | `update_tx_stats`    | `TxStats(subject)`                          |
 | `record_repayment`   | `RepaymentRecord(subject)`                  |
-| `set_vc_count`       | `VcCount(subject)`                          |
+| `set_vc_count`       | `VcCount(subject)` (deprecated fallback)    |
+| `propose_weights` / `apply_weights` | Instance storage (`PendingWeights`, `Config`) |
 | `compute_score`      | `Score(subject)`, `TxStats(subject)`, `RepaymentRecord(subject)`, `VcCount(subject)` |
 | `maintain_storage`   | Instance storage                            |
 
@@ -342,12 +488,30 @@ Soroban persistent and instance storage entries have a time-to-live (TTL) measur
 | ---------------- | ------------------------------------------ |
 | `initialize`     | Instance storage (Admin)                   |
 | `revoke`         | `Status(vc_hash)`, `IssuerOfVC(vc_hash)`   |
+| `revoke_with_reason` | `Status(vc_hash)`, `IssuerOfVC(vc_hash)`, `RevocationReason(vc_hash)` |
 | `batch_revoke`   | `Status(vc_hash)`, `IssuerOfVC(vc_hash)`   |
+| `batch_revoke_with_subjects` | Per-entry status, issuer, and reason entries |
 | `maintain_storage` | Instance storage                         |
+
+**governance**
+
+| Operation | Entry extended |
+| --------- | -------------- |
+| `initialize` | Instance storage |
+| `create_proposal` / `vote` / `execute` / `apply_weights` | Proposal and vote-weight entries; instance storage |
+| `register_voter` / `update_voter_weight` | `VoterWeight(voter)` |
+| `maintain_storage` | Instance storage |
+
+**score-range-verifier**
+
+| Operation | Entry extended |
+| --------- | -------------- |
+| `initialize` | Instance storage |
+| `verify_and_consume` / `verify_tier_and_consume` | `ConsumedProof(proof_hash)` |
 
 ### Maintenance recommendations
 
-- Deploy an off-chain cron job (or serverless function) that calls `maintain_storage` on all three contracts at least once every **6 months** (well within the 1‑year instance TTL).
+- Deploy an off-chain cron job (or serverless function) that calls `maintain_storage` on `identity-oracle`, `credit-oracle`, `revocation-registry`, and `governance` at least monthly (well within the ~29-day instance TTL extension window).
 - No additional action is needed for persistent entries — their TTLs are extended automatically whenever they are written.
 - If an entry has not been touched for more than ~30 days, it may be archived. This is by design: orphaned data can be garbage-collected by the network.
 
@@ -398,7 +562,7 @@ The admin may also configure an optional **dispute bond** to make spam flagging 
 
 ### Resolution and feeder re-sync
 
-When the admin accepts a dispute, the contract emits a `DsptRslv` event containing `(subject, input_key)`. The off-chain feeder indexes this event, re-fetches the flagged data, and submits the correction via `update_tx_stats`, `record_repayment`, or `set_vc_count`. Anyone can then call `compute_score` to recompute with corrected inputs.
+When the admin accepts a dispute, the contract emits a `DsptRslv` event containing `(subject, input_key)`. The off-chain feeder indexes this event, re-fetches the flagged data, and submits the correction via `update_tx_stats`, `record_repayment`, or — only on legacy deployments without an identity oracle — the deprecated `set_vc_count`. Anyone can then call `compute_score` to recompute with corrected inputs.
 
 When the admin rejects a dispute, a `DsptRjct` event is emitted. The subject may re-file if they believe the data is still incorrect.
 
@@ -452,7 +616,7 @@ A trusted issuer (registered by the admin) calls `anchor_vc` with the subject's 
 
 ### 3. Feeder updates credit inputs
 
-An off-chain indexer (the feeder) monitors the subject's on-chain activity and periodically calls `set_vc_count` and `update_tx_stats` on credit-oracle to keep the non-identity scoring inputs fresh. The live VC count now comes from the cached `ActiveVCCount(Address)` inside identity-oracle, so the feeder no longer needs to read it for the cross-contract score path.
+An off-chain indexer (the feeder) monitors the subject's on-chain activity and periodically calls `update_tx_stats` on credit-oracle to keep transaction inputs fresh. The live VC count comes from the cached `ActiveVCCount(Address)` inside identity-oracle via the cross-contract score path, so the feeder does not need to call the deprecated `set_vc_count` once an identity oracle is configured.
 
 ### 4. Lender records repayments
 
@@ -507,15 +671,15 @@ the contract admin can update the interval with
 
 ---
 
-### ADR-002 — Uniform `require_admin` helper across all three contracts
+### ADR-002 — Uniform `require_admin` helper across the original three contracts
 
 **Status:** Accepted
 
 **Context**
 
-Prior to this change the three contracts used two different admin-auth styles:
+Prior to this change `identity-oracle`, `credit-oracle`, and `revocation-registry` used two different admin-auth styles:
 
-- `update_weights` / `propose_weights` called `stored_admin.require_auth()`
+- `propose_weights` called `stored_admin.require_auth()`
   directly after loading the admin from storage (implicit lookup).
 - `register_feeder`, `register_lender`, `register_issuer` etc. required the
   caller to pass `admin` as an explicit parameter, then compared it against

@@ -10,23 +10,17 @@ Soroban events are structured as a topic vector and a data payload. By conventio
 
 #### Initialized
 
-The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit an `Initialized` event during their `initialize` function. The `governance` contract also emits one — see the Governance section below. In all cases the event is emitted exactly once per contract, immediately after the admin address and target wiring is stored.
+The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit an `Initialized` event during their `initialize` function with the admin address. The `governance` contract emits `Initialized` with both its admin and the credit-oracle it governs. Each event is emitted exactly once per contract; the `AlreadyInitialized` error prevents re-initialization.
 
 - **Topic:** `[Symbol("Initialized")]`
-- **Data:** `admin: Address` (governance uses `(admin: Address, credit_oracle: Address)` — see below)
+- **Data:** `admin: Address` for `identity-oracle`, `credit-oracle`, and `revocation-registry`; `(admin: Address, credit_oracle: Address)` for `governance`
 - **Emitted When:** The contract is initialized with an administrator address.
+- **Verifier note:** `score-range-verifier` emits `Init` rather than `Initialized`; see [Score Range Verifier Events](#5-score-range-verifier-events).
 - **feeder Action:** None (metadata tracking).
 
 ---
 
 ### 1. Identity Oracle Events
-
-#### Initialized
-
-- **Topic:** `[Symbol("Initialized")]`
-- **Data:** `admin: Address`
-- **Emitted When:** The contract is initialized with an admin address.
-- **Note:** Emitted exactly once — the `AlreadyInitialized` error prevents re-initialization.
 
 #### DIDAnch
 
@@ -54,13 +48,14 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Topic:** `[Symbol("VCAnch")]`
 - **Data:** `(issuer: Address, subject: Address, vc_hash: BytesN<32>)`
 - **Emitted When:** A trusted issuer anchors a new Verifiable Credential for a subject.
-- **feeder Action:** Trigger sync for `subject` (fetch new VC count, submit `set_vc_count`).
+- **feeder Action:** Trigger a sync for `subject`. Once `credit-oracle` has `IdentityOracleId` configured, it reads the live VC count from `identity-oracle` during `compute_score`; do not call the deprecated `set_vc_count`. Only legacy deployments without an identity-oracle link use that fallback.
 
 #### VCRev
 
 - **Topic:** `[Symbol("VCRev")]`
 - **Data:** `(issuer: Address, subject: Address, vc_hash: BytesN<32>)`
 - **Emitted When:** A locally anchored credential transitions to revoked via the issuer or an authorized delegate. Repeated revocations do not emit this event. Identity deactivation and revocation-registry events are reported separately.
+- **feeder Action:** Refresh the subject's active VC state and recompute or queue score computation according to feeder policy.
 
 #### RevocationRegistryUpdated
 
@@ -91,26 +86,20 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 
 ### 2. Revocation Registry Events
 
-#### Initialized
-
-- **Topic:** `[Symbol("Initialized")]`
-- **Data:** `admin: Address`
-- **Emitted When:** The contract is initialized with an admin address.
-- **Note:** Emitted exactly once — the `AlreadyInitialized` error prevents re-initialization.
-
 #### Revoked
 
 - **Topic:** `[Symbol("Revoked")]`
-- **Data:** `(issuer: Address, vc_hash: BytesN<32>)`
-- **Emitted When:** An issuer revokes a single VC hash, or for each individual VC hash revoked during `batch_revoke`.
-- **Note:** The payload carries no `subject` — the registry stores revocations keyed only by `vc_hash`. The subject forwarded to `revoke` is recorded through the identity-oracle's `mark_vc_revoked`; indexers can resolve per-subject revocations with `IdentityOracle::list_revoked_for_subject(subject)`.
-- **feeder Action:** Map the `vc_hash` to the subject, decrement their VC count, and submit `set_vc_count` to the credit oracle.
+- **Data:** `(issuer: Address, vc_hash: BytesN<32>, reason: u32)`
+- **Emitted When:** An issuer revokes a single VC hash via `revoke` or `revoke_with_reason`, or for each individual VC hash revoked during `batch_revoke` or `batch_revoke_with_subjects`.
+- **Reason codes:** `0` Unspecified, `1` KeyCompromise, `2` AffiliationChanged, `3` Superseded, `4` CessationOfOperation. `revoke` and `batch_revoke` record `0`; `revoke_with_reason` and `batch_revoke_with_subjects` record the supplied code and reject values above `4`.
+- **Note:** The payload carries no `subject` — the registry stores revocations keyed only by `vc_hash`. For `revoke`/`revoke_with_reason` and `batch_revoke_with_subjects`, the subject is forwarded to `identity-oracle.mark_vc_revoked` when the identity oracle is linked. Indexers can resolve per-subject revocations with `IdentityOracle::list_revoked_for_subject(subject)`.
+- **feeder Action:** Record the revocation and reason. When `credit-oracle` has `IdentityOracleId` configured, do not call the deprecated `set_vc_count`: `compute_score` reads the live VC count from `identity-oracle`, which already received the revocation. For legacy deployments without an identity-oracle link, map `vc_hash` to `subject` and use `set_vc_count` only as a fallback.
 
 #### BatchRev
 
 - **Topic:** `[Symbol("BatchRev")]`
 - **Data:** `(issuer: Address, count: u32)`
-- **Emitted When:** An issuer revokes a batch of VC hashes via `batch_revoke`. Emitted once at the completion of `batch_revoke` after all per-VC `Revoked` events for the batch have been emitted.
+- **Emitted When:** An issuer revokes a batch of VC hashes via `batch_revoke` or `batch_revoke_with_subjects`. Emitted once at the completion of the batch after all per-VC `Revoked` events for the batch have been emitted. `batch_revoke` emits each `Revoked` with reason `0`; `batch_revoke_with_subjects` emits each entry's supplied reason.
 - **feeder Action:** Optional aggregate tracking or metric collection. Indexers synchronizing credential status rely on the preceding per-VC `Revoked` events emitted for each item in the batch.
 
 ---
@@ -143,16 +132,18 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 ### 3. Credit Oracle Events
 
 #### IdentityOracleUpdated
+
 - **Topic:** `[Symbol("IdentityOracleUpdated")]`
-* **Data:** `identity_oracle_id: Address`
-* **Emitted When:** The admin sets or updates the identity-oracle contract ID on the credit oracle via `set_identity_oracle`.
-* **Feeder Action:** None (configuration tracking). Update local cache of the identity-oracle address.
+- **Data:** `identity_oracle_id: Address`
+- **Emitted When:** The admin sets or updates the identity-oracle contract ID on the credit oracle via `set_identity_oracle`.
+- **feeder Action:** None (configuration tracking). Update local cache of the identity-oracle address.
 
 #### Score
 
 - **Topic:** `[Symbol("Score")]`
 - **Data:** `(subject: Address, score: u32)`
 - **Emitted When:** A subject's credit score is recomputed and updated.
+- **feeder Action:** None required; downstream consumers can refresh cached scores or lending decisions from this event.
 
 #### RepaymentRecorded
 
@@ -214,11 +205,42 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Data:** `(vc_weight: u32, tx_weight: u32, repayment_weight: u32)`
 - **Emitted When:** Pending or direct weights are applied.
 
-#### CdSet
+#### VcCntDep
 
-- **Topic:** `[Symbol("CdSet")]`
-- **Data:** `(ledgers: u32, admin: Address)`
+- **Topic:** `[Symbol("VcCntDep")]`
+- **Data:** `(subject: Address, count: u32)`
+- **Emitted When:** The deprecated `set_vc_count` entry point is called while `IdentityOracleId` is configured on the credit oracle.
+- **feeder Action:** Stop calling `set_vc_count`. The cached count is ignored for score computation when an identity oracle is configured; `compute_score` reads `get_active_vc_count` from `identity-oracle` directly. Use `set_vc_count` only for legacy deployments without an identity-oracle link.
+
+#### CooldownUpdated
+
+- **Topic:** `[Symbol("CooldownUpdated")]`
+- **Data:** `ledgers: u32`
 - **Emitted When:** The compute cooldown ledgers value is updated by the admin.
+
+#### VcWtSet
+
+- **Topic:** `[Symbol("VcWtSet")]`
+- **Data:** `(type_name: Symbol, weight: u32)`
+- **Emitted When:** The admin sets the score weight for a VC credential type.
+
+#### RecDecay
+
+- **Topic:** `[Symbol("RecDecay")]`
+- **Data:** `(enabled: bool, decay_bps_per_day: u32, min_recency_bps: u32, decay_floor_score: u32)`
+- **Emitted When:** The admin updates the recency-decay configuration used by score computation and the circuit witness.
+
+#### DisputeTimeoutUpdated
+
+- **Topic:** `[Symbol("DisputeTimeoutUpdated")]`
+- **Data:** `ledgers: u32`
+- **Emitted When:** The admin updates the dispute review timeout in ledgers.
+
+#### AdmProp / AdmAccept
+
+- **Topic:** `[Symbol("AdmProp")]` or `[Symbol("AdmAccept")]`
+- **Data:** `new_admin: Address`
+- **Emitted When:** The current credit-oracle admin proposes a transfer (`AdmProp`) or the proposed admin accepts it (`AdmAccept`).
 
 #### DsptFild
 
@@ -233,7 +255,7 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Topic:** `[Symbol("DsptRslv")]`
 - **Data:** `(subject: Address, input_key: Symbol)`
 - **Emitted When:** The admin accepts the dispute with `resolve_dispute(subject, input_key, true)`, moving the record to `Resolved`.
-- **feeder Action:** Re-fetch and correct the flagged input, then resubmit it (`update_tx_stats`, `record_repayment`, or `set_vc_count`) so the score is recomputed from clean data.
+- **feeder Action:** Re-fetch and correct the flagged input, then resubmit it so the score is recomputed from clean data. For `tx_stats`, call `update_tx_stats`; for `repayment`, call `record_repayment`. For `vc_count`, do not call the deprecated `set_vc_count` when `IdentityOracleId` is configured — `compute_score` reads the live count from `identity-oracle`. Only legacy deployments without an identity-oracle link use the deprecated fallback (which emits `VcCntDep`).
 
 #### DsptRjct
 
@@ -255,29 +277,55 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 
 ### 4. Governance Events
 
-#### Initialized
+The governance initialization event is documented once under [Common Events](#0-common-events). The remaining governance events are:
 
-- **Topic:** `[Symbol("Initialized")]`
-- **Data:** `(admin: Address, credit_oracle: Address)`
-- **Emitted When:** The governance contract is initialized with an admin address and the credit-oracle it will govern. The admin address must be passed in by the caller (matches the `initialize` parameter); `credit_oracle` is also passed in at init time and must match the address stored under `DataKey::CreditOracle`.
-- **Note:** The data format differs from the other contracts because governance's `initialize` signature includes the credit-oracle target. The identity-oracle address is not currently stored by governance (a specific follow-up to issue #39 would make this consistent — for now governance is the only contract that emits more than just the admin on init). Emitted exactly once — the `AlreadyInitialized` error prevents re-initialization.
-
-#### ProposalCreated
+#### PropCreat
 
 - **Topic:** `[Symbol("PropCreat"), proposal_id: u64]`
 - **Data:** `(proposer: Address, expiry_ledger: u32, metadata_cid: String)`
 - **Emitted When:** A new governance proposal is created.
 
-#### ProposalExecuted
+#### Voted
+
+- **Topic:** `[Symbol("Voted"), proposal_id: u64]`
+- **Data:** `(voter: Address, vote_for: bool, vote_weight: i128)`
+- **Emitted When:** A registered voter casts a vote on an open proposal.
+
+#### PropExec
 
 - **Topic:** `[Symbol("PropExec"), proposal_id: u64]`
 - **Data:** `(votes_for: i128, votes_against: i128)`
 - **Emitted When:** An expired governance proposal is executed.
 
-#### ProposalCancelled
-* **Topic:** `[Symbol("PropCanc"), proposal_id: u64]`
-* **Data:** `canceller: Address`
-* **Emitted When:** A governance proposal is cancelled.
+#### VCln
+
+- **Topic:** `[Symbol("VCln"), proposal_id: u64]`
+- **Data:** `voter_count: u32`
+- **Emitted When:** A finished proposal's per-voter tracking entries are cleaned up.
+
+#### WtApplied
+
+- **Topic:** `[Symbol("WtApplied")]`
+- **Data:** `ledger_sequence: u32`
+- **Emitted When:** Governance successfully calls the credit-oracle's `apply_weights` after the timelock expires. The credit-oracle also emits its own `WtApply` event with the applied weights.
+
+#### OracleAdminAccepted
+
+- **Topic:** `[Symbol("OracleAdminAccepted")]`
+- **Data:** `(admin: Address, credit_oracle: Address)`
+- **Emitted When:** Governance accepts the credit-oracle admin role through `accept_oracle_admin`.
+
+#### VoterReg / VoterUpd / VoterDer
+
+- **Topic:** `[Symbol("VoterReg"), voter: Address]`, `[Symbol("VoterUpd"), voter: Address]`, or `[Symbol("VoterDer"), voter: Address]`
+- **Data:** `weight: i128` for `VoterReg`/`VoterUpd`; `()` for `VoterDer`
+- **Emitted When:** The governance admin registers a voter, updates a voter's weight (including setting it to zero), or deregisters a voter.
+
+#### PropCanc
+
+- **Topic:** `[Symbol("PropCanc"), proposal_id: u64]`
+- **Data:** `canceller: Address`
+- **Emitted When:** The proposer or governance admin cancels a proposal.
 
 #### ProposalVetoed
 
@@ -286,11 +334,47 @@ The `identity-oracle`, `credit-oracle`, and `revocation-registry` contracts emit
 - **Emitted When:** The designated emergency guardian calls `emergency_veto` to cancel a proposal before execution. The proposal becomes unexecutable immediately, even if it passed voting and is inside the execution-delay timelock.
 - **Indexer Action:** Treat the proposal as permanently cancelled. The reason is also readable via `get_veto_reason(proposal_id)`.
 
-#### WeightsApplied
+#### QuorumSet / QuorumPercentSet / QuorumBpsSet / GuardianSet
 
-- **Topic:** `[Symbol("WtApplied")]`
-- **Data:** `ledger_sequence: u32`
-- **Emitted When:** The credit-oracle's pending weights have reached their effective ledger and are successfully applied.
+- **Topic:** `[Symbol("QuorumSet")]`, `[Symbol("QuorumPercentSet")]`, `[Symbol("QuorumBpsSet")]`, or `[Symbol("GuardianSet")]`
+- **Data:** `(admin: Address, value)` where `value` is the new quorum, percentage, basis points, or guardian address
+- **Emitted When:** The governance admin updates quorum configuration or designates the emergency guardian.
+
+#### MinVotingPeriodUpdated / MinExecutionDelayUpdated / MinProposerWeightUpdated
+
+- **Topic:** `[Symbol("MinVotingPeriodUpdated")]`, `[Symbol("MinExecutionDelayUpdated")]`, or `[Symbol("MinProposerWeightUpdated")]`
+- **Data:** The new minimum value (`u32` for voting period and execution delay; `i128` for proposer weight)
+- **Emitted When:** The governance admin updates a proposal-creation guard. Existing proposals are unaffected.
+
+#### AdProp / AdAccept
+
+- **Topic:** `[Symbol("AdProp")]` or `[Symbol("AdAccept")]`
+- **Data:** `(previous_admin: Address, new_admin: Address)`
+- **Emitted When:** The governance admin proposes an admin transfer or the proposed admin accepts it.
+
+#### Upgrade
+
+- **Topic:** `[Symbol("Upgrade")]`
+- **Data:** `new_wasm_hash: BytesN<32>`
+- **Emitted When:** The governance admin upgrades the governance contract WASM.
+
+#### Paused / Unpaused
+
+- **Topic:** `[Symbol("Paused")]` or `[Symbol("Unpaused")]`
+- **Data:** `()`
+- **Emitted When:** The governance admin pauses or resumes proposal creation, voting, and execution.
+
+---
+
+### 5. Score Range Verifier Events
+
+#### Init
+
+- **Topic:** `[Symbol("Init")]`
+- **Data:** `(admin: Address, vk_hash: BytesN<32>, circuit_version: u32)`
+- **Emitted When:** `initialize` stores the verifier admin, verification-key hash, and circuit version. Emitted exactly once; re-initialization fails with `AlreadyInitialized`.
+- **Note:** The verifier emits `Init`, not `Initialized`. Verification methods do not emit events; `verify_and_consume` and `verify_tier_and_consume` update replay-protection storage without emitting an event.
+- **Indexer Action:** Record the verifier's configured `vk_hash` and `circuit_version` and alert if they differ from the published trusted-setup output or expected deployment version.
 
 ---
 
@@ -369,20 +453,20 @@ To maintain a real-time credit score, the off-chain feeder performs the followin
 
 1. Subscribe to `VCAnch` events on `identity-oracle`.
 2. Extract the `subject` address from the event payload.
-3. Call `get_active_vc_count(subject)` on `identity-oracle` via read-only RPC simulation to get the latest count.
-4. Call `set_vc_count(feeder, subject, count)` on `credit-oracle`.
+3. When `credit-oracle` has `IdentityOracleId` configured, `compute_score` reads the live VC count from `identity-oracle` through `get_active_vc_count`; the feeder does not need to write a cached count. Trigger or queue score computation according to feeder policy.
+4. Only on legacy deployments without an identity-oracle link, fetch `get_active_vc_count(subject)` via read-only RPC simulation and call the deprecated `set_vc_count(feeder, subject, count)`. That call emits `VcCntDep` when an identity oracle is configured and should not be used once the link exists.
 
 ### Scenario B: VC Revoked
 
 1. Subscribe to `Revoked` events on `revocation-registry`.
-2. Extract the `vc_hash`.
-3. Resolve the `subject` address associated with that `vc_hash` (e.g. from local indexing database).
-4. Call `get_active_vc_count(subject)` on `identity-oracle` via read-only RPC simulation to get the decremented count.
-5. Call `set_vc_count(feeder, subject, count)` on `credit-oracle`.
+2. Extract `(issuer, vc_hash, reason)` from the event payload. The event does not carry a subject address.
+3. Resolve the `subject` address associated with that `vc_hash` from the local indexing database. For `revoke`/`revoke_with_reason` and `batch_revoke_with_subjects`, the linked `identity-oracle` has already received `mark_vc_revoked`.
+4. When `IdentityOracleId` is configured on `credit-oracle`, do not call `set_vc_count`; the next `compute_score` reads the decremented live count from `identity-oracle`. Trigger or queue score computation according to feeder policy.
+5. Only on legacy deployments without an identity-oracle link, fetch the active count via read-only RPC simulation and call the deprecated `set_vc_count(feeder, subject, count)` fallback.
 
 ### Scenario C: Dispute Resolved
 
 1. Subscribe to `DsptFild`, `DsptRslv`, `DsptRjct`, and `DsptExpr` on `credit-oracle` with `sdk.subscribeToDisputeEvents(subject, callback)`.
 2. On a `DsptRslv` event, re-fetch the input named by `inputKey` (`tx_stats`, `repayment`, or `vc_count`) from its source of truth.
-3. Resubmit the corrected value with `update_tx_stats`, `record_repayment`, or `set_vc_count`.
+3. Resubmit corrected `tx_stats` with `update_tx_stats` or corrected repayment data with `record_repayment`. For `vc_count`, do not call the deprecated `set_vc_count` when `IdentityOracleId` is configured: `compute_score` reads the live count from `identity-oracle`. Only legacy deployments without that link use the deprecated fallback, which emits `VcCntDep`.
 4. `DsptFild` is informational (an admin still has to rule); `DsptRjct` means the existing input was confirmed correct, so no resubmission is needed; `DsptExpr` means the review window elapsed without a decision, so the input is unchanged and the dispute lock is cleared.

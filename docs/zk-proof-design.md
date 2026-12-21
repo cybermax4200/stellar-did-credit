@@ -2,9 +2,9 @@
 
 This document defines the zero-knowledge proof layer for **selective score disclosure** in stellar-did-credit. Phase 4 lets a subject prove statements such as "my credit score is above 650" to a lender without revealing the exact score, underlying VC count, transaction volume, or repayment rate.
 
-**Status:** Research / design — no circuit or verifier contract is implemented yet. This document is the starting point for Phase 4 contributors.
+**Status:** Implemented circuit and Soroban verifier (circuit version 3). The threshold and tier verification keys currently embedded in `score-range-verifier` are development fixed-seed keys; a trusted setup ceremony and production key replacement are still required before mainnet.
 
-**Related specs:** [Scoring Specification](scoring-spec.md) · [Architecture Overview](architecture.md)
+**Related specs:** [ZK Circuit Specification](zk-spec.md) · [Scoring Specification](scoring-spec.md) · [Trusted Setup](zk-trusted-setup.md) · [Architecture Overview](architecture.md)
 
 ---
 
@@ -32,58 +32,49 @@ The primary statement Phase 4 targets:
 > **Statement S(threshold, subject, snapshot):**
 > I know a witness `w` such that:
 >
-> 1. `score = f(w)` where `f` is the deterministic scoring function defined in [scoring-spec.md](scoring-spec.md).
+> 1. `score = f(w)` where `f` is the deterministic scoring function defined in [scoring-spec.md](scoring-spec.md) and specified for the circuit in [zk-spec.md](zk-spec.md).
 > 2. `score > threshold` (generalized to range proofs below).
-> 3. `score` was computed from on-chain inputs that match the **credit-oracle snapshot** identified by public inputs `(credit_oracle_id, subject, score_commitment_root)`.
-> 4. The witness `w` includes the private fields of a valid `ScoreRecord` and the raw scoring inputs used at computation time.
+> 3. `score` was computed from inputs whose committed record matches the public `(credit_oracle_id, subject, score_commitment, snapshot_ledger)` binding.
+> 4. The witness `w` includes the private fields of a valid `ScoreRecord`, the raw scoring inputs, the active scoring weights, the recency-decay configuration, and the commitment blinding factor.
+>
+> The tier-band variant, `ScoreTierCircuit`, replaces `score > threshold` with membership in the requested Bronze, Silver, or Gold band and uses the same committed score record and eight-element public-input layout.
 
 ### Formal witness and public inputs
 
 **Private witness (prover-only):**
 
-| Field | Type | Role |
-| ----- | ---- | ---- |
-| `score` | `u32` | Final credit score (300–850) |
-| `vc_count` | `u32` | VC count at computation |
-| `tx_volume_30d` | `i128` | 30-day volume in stroops |
-| `avg_counterparties` | `u32` | Average distinct counterparties, 30d — **must** be part of the commitment; see soundness note below |
-| `repayment_rate` | `u32` | Basis points (0–10000) |
-| `last_updated` | `u64` | Ledger timestamp of computation |
-| `computed_at_ledger` | `u32` | Ledger sequence of computation |
-| `stale` | `bool` | Whether the score is stale at the time the proof is generated |
-| `vc_weight`, `tx_weight`, `repayment_weight` | `u32` | Weights active at computation |
-| `vc_score`, `tx_score`, `repay_score`, `counterparty_bonus` | `u32` | Intermediate component scores |
-| `composite` | `u32` | Weighted composite before final mapping |
-| `blinding` | field element | Commitment randomness |
+| Group | Fields | Role |
+| ----- | ------ | ---- |
+| `ScoreRecord` fields | `score`, `vc_count`, `tx_volume_30d`, `avg_counterparties`, `repayment_rate`, `last_updated`, `computed_at_ledger`, `stale` | Private record opened by `score_commitment` |
+| Freshness fields | `score_timestamp` | Constrained equal to `last_updated` and checked against verifier time |
+| Raw scoring inputs | `vc_points`, `on_time_count`, `total_count`, `total_repaid`, `decay_floor_score` | Inputs required to re-derive the score in-circuit |
+| Scoring weights | `vc_weight`, `tx_weight`, `repayment_weight` | Active weights, constrained to sum to 100 and committed in `score_commitment` |
+| Derived values | `base_score`, `vc_score`, `volume_score`, `counterparty_bonus`, `tx_score`, `repayment_rate_score`, `repayment_volume_score`, `repay_score`, `repay_rem`, `composite`, division quotients, `total_count_is_zero`, `total_count_inv` | Constrained intermediate values used by the scoring gadget |
+| Commitment randomness | `blinding` | BLS12-381 scalar field element `Fr` |
 
 **Public inputs (verifier-visible):**
 
-| Field | Type | Role |
-| ----- | ---- | ---- |
-| `threshold` | `u32` | Minimum score the prover claims |
-| `subject` | `Address` | Stellar account whose score is attested |
-| `credit_oracle_id` | `Address` | Contract whose state is referenced |
-| `score_commitment` | `BytesN<32>` | Commitment to the private `ScoreRecord` |
-| `weights_commitment` | `BytesN<32>` | Commitment to active `ScoringWeights` (or hash of public weights) |
-| `snapshot_ledger` | `u32` | Ledger sequence when inputs were valid |
-| `domain_separator` | `BytesN<32>` | Protocol/version binding (anti cross-protocol replay) |
+| Position | Threshold circuit | Tier circuit | Type | Role |
+| -------- | ----------------- | ------------ | ---- | ---- |
+| 0 | `threshold` | `tier_level` | `u32` | Minimum score to exceed, or tier level `1..=3` |
+| 1 | `subject` | `subject` | `Address` | Stellar account whose score is attested |
+| 2 | `credit_oracle_id` | `credit_oracle_id` | `Address` | Source contract whose state is referenced |
+| 3 | `score_commitment` | `score_commitment` | `BytesN<32>` | Poseidon commitment to the private score fields |
+| 4 | `snapshot_ledger` | `snapshot_ledger` | `u32` | Ledger sequence when the score was computed |
+| 5 | `domain_separator` | `domain_separator` | `BytesN<32>` | Protocol and circuit-version binding |
+| 6 | `current_timestamp` | `current_timestamp` | `u64` | Verifier timestamp in seconds |
+| 7 | `max_validity_window` | `max_validity_window` | `u64` | Maximum permitted score age in seconds |
 
-The circuit enforces:
+The exact scoring formula, integer-division semantics, clamping, no-history handling, and decay-floor rules are specified in [zk-spec.md §4](zk-spec.md#4-constraints) and implemented from [scoring-spec.md](scoring-spec.md). The circuit enforces that formula together with:
 
-```
-score > threshold
-score == clamp(MIN_SCORE + composite * 550 / 100, MIN_SCORE, MAX_SCORE)
-composite == (vc_score * vc_w + (tx_score + counterparty_bonus) * tx_w + repay_score * repay_w) / 100
-vc_score == min(vc_count * 20, 100)
-tx_score == min(tx_volume_30d / 100_000_000, 100)   // integer division
-repay_score == repayment_rate / 100
-counterparty_bonus == 10 if avg_counterparties >= 10 else 0
-score_commitment == Commit(score, vc_count, tx_volume_30d, avg_counterparties, repayment_rate, last_updated, computed_at_ledger, blinding)
-```
+- `vc_weight + tx_weight + repayment_weight == 100`.
+- `score > threshold` for the threshold circuit, or the selected tier band for `ScoreTierCircuit`.
+- `score_timestamp == last_updated`, `stale == false`, `score_timestamp <= current_timestamp`, and `current_timestamp - score_timestamp <= max_validity_window`.
+- `score_commitment == Poseidon(domain_tag, score, vc_count, tx_volume_30d, avg_counterparties, repayment_rate, last_updated, computed_at_ledger, stale, vc_weight, tx_weight, repayment_weight, blinding)`.
 
-The on-chain verifier checks the SNARK **and** that public inputs match the invocation arguments. Binding `subject` and `credit_oracle_id` into the Fiat–Shamir transcript prevents proof reuse across accounts or deployments.
+The on-chain verifier checks the SNARK **and** that public inputs match the invocation arguments. Binding `subject`, `credit_oracle_id`, `snapshot_ledger`, `domain_separator`, and freshness inputs into the proof prevents reuse across accounts, deployments, or stale snapshots.
 
-> **Soundness note (added on review):** `avg_counterparties` must be part of `score_commitment`'s preimage, not just an unconstrained witness input. `vc_score`, `tx_score`, and `repay_score` are each pinned to committed `ScoreRecord` fields (`vc_count`, `tx_volume_30d`, `repayment_rate`), so a prover can't misreport them. `avg_counterparties` is not a `ScoreRecord` field today — it lives only on `TxStats` — so without this binding a prover could set `avg_counterparties >= 10` unconditionally and claim a `counterparty_bonus` the on-chain data doesn't support, inflating the proven score by up to 3 composite points undetected. See Open research question 11 below for the implementation path (extend `ScoreRecord`, vs. a separate `TxStats` commitment the verifier also checks).
+> **Soundness note:** `avg_counterparties` is part of the commitment preimage, not an unconstrained witness input, so a prover cannot inflate `counterparty_bonus` without breaking the commitment opening. Circuit v3 also commits the three scoring weights and enforces that they sum to 100, closing the earlier gap where uncommitted weights could inflate the proven score. `vc_score`, `tx_score`, and `repay_score` are pinned to committed fields and scoring inputs by the circuit formula.
 
 ### Extended statements (future)
 
@@ -118,19 +109,19 @@ The on-chain verifier checks the SNARK **and** that public inputs match the invo
 | Threat | Impact | Mitigation |
 | ------ | ------ | ---------- |
 | **Proof replay** | Adversary re-submits a valid proof in a different context | Bind `domain_separator`, `subject`, `credit_oracle_id`, and optional nonce/challenge in public inputs; lender stores consumed proof hashes |
-| **Stale snapshot** | Subject proves an old high score after score drops | Require `snapshot_ledger` or `last_updated` in public inputs; lender policy rejects proofs older than N ledgers |
+| **Stale snapshot** | Subject proves an old high score after score drops | The circuit binds `current_timestamp` and `max_validity_window` to `score_timestamp`/`last_updated`; lenders also enforce their own freshness policy and may reject old `snapshot_ledger` values |
 | **Wrong subject** | Proof for Alice used by Bob | `subject` is a public input hashed into the circuit |
 | **Score inflation in circuit** | Prover fakes `score` without valid inputs | Circuit re-implements `f` from [scoring-spec.md](scoring-spec.md); commitment opens to consistent witness |
 | **On-chain / off-chain drift** | Circuit formula differs from deployed `compute_score` | Version `domain_separator` per scoring-spec revision; integration tests against contract snapshots |
-| **Trusted setup compromise** (Groth16) | Forged proofs for that circuit | Use audited ceremony; document circuit hash in verifier; consider PLONK for updatable SRS |
-| **Verifier DoS** | Large proofs exhaust Soroban budget | Fixed proof size (Groth16); gas benchmarks before mainnet; reject malformed lengths early |
+| **Trusted setup compromise** (Groth16) | Forged proofs for that circuit | Replace the development keys with an audited multi-party ceremony; publish the transcript and `vk_hash`; consider PLONK for an updatable SRS |
+| **Verifier DoS** | Large proofs exhaust Soroban budget | Fixed 384-byte uncompressed proof encoding; gas benchmarks before mainnet; reject malformed lengths early |
 
 ### Trust assumptions
 
 1. The **credit-oracle contract** correctly stores inputs used by feeders and lenders (existing protocol assumption).
-2. The **verifier contract** embeds the correct verification key for the deployed circuit version.
+2. The **verifier contract** embeds the correct threshold and tier verification keys for the deployed circuit version. The current development keys must be replaced through the documented trusted setup before mainnet.
 3. The **prover** obtains witness data honestly (typically by reading their own on-chain `ScoreRecord` and inputs after calling `compute_score`).
-4. Phase 4 v1 does **not** prove that `compute_score` was called on-chain — only that the witness is consistent with the public scoring formula. Optional Phase 4b can add a Merkle inclusion proof against on-chain storage.
+4. Phase 4 v1 does **not** prove that `compute_score` was called on-chain — only that the witness is consistent with the public scoring formula and freshness window. Optional Phase 4b can add a Merkle inclusion proof against on-chain storage.
 
 ---
 
@@ -138,32 +129,30 @@ The on-chain verifier checks the SNARK **and** that public inputs match the invo
 
 A hiding commitment lets the prover demonstrate range relations on `score` without revealing other fields.
 
-### Recommended: Pedersen-style vector commitment (BN254 field)
+### Implemented: Poseidon hash commitment (BLS12-381 `Fr`)
 
-Map each `ScoreRecord` field to a field element and commit:
+`score_commitment` is a fixed-length Poseidon hash over the BLS12-381 scalar field `Fr` (circuit version 3):
 
-```
-C = score·G_score + vc_count·G_vc + tx_vol·G_tx + avg_cp·G_cp + repay_rate·G_repay
-  + last_updated·G_ts + computed_at_ledger·G_ledger + stale·G_stale + blinding·H
-```
-
-`avg_cp` (average counterparties) is included so `counterparty_bonus` is bound to on-chain `TxStats` data rather than left as a free witness value — see the soundness note above.
-
-- **Hiding:** `blinding` prevents recovery of individual fields from `C`.
-- **Binding:** discrete-log assumption on the chosen curve.
-- **Range proofs:** decompose `score - threshold` into bits and prove each bit ∈ {0,1} (or use Bulletproofs-style inner-product argument inside the SNARK).
-
-**On Stellar today:** BN254 arithmetic is proposed in [CAP-0074](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0074.md) (not yet production-default). Phase 4 development should target BN254 inside the circuit while the Soroban verifier uses **Groth16 on BLS12-381** ([CAP-0059](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0059.md), available) with public inputs that include the commitment hash.
-
-### Alternative: Poseidon hash commitment
-
-If [CAP-0075](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0075.md) (Poseidon) is available on the target network:
-
-```
-commitment = Poseidon(score, vc_count, tx_volume_30d, repayment_rate, last_updated, computed_at_ledger, stale, blinding)
+```text
+state0 = [ DOMAIN_TAG, score, vc_count, tx_volume_30d, avg_counterparties,
+           repayment_rate, last_updated, computed_at_ledger, stale,
+           vc_weight, tx_weight, repayment_weight, blinding ]
+C      = Poseidon-permutation(state0)[1]
 ```
 
-Poseidon is SNARK-friendly (few constraints) and aligns with future Stellar host functions. The circuit proves knowledge of preimage and the score relation simultaneously.
+The preimage contains 11 committed score fields plus the blinding factor (12 rate inputs). The domain tag occupies the capacity element, so the state width is 13 and one permutation is sufficient.
+
+| Parameter | Value |
+| --------- | ----- |
+| Field | BLS12-381 scalar field `Fr` (255-bit) |
+| State width `t` | 13 (rate 12, capacity 1) |
+| S-box | `x^5` |
+| Full rounds `R_F` | 8 (4 + 4) |
+| Partial rounds `R_P` | 60 |
+| Domain tag | ASCII `sdc::score-commit::v3` in the capacity element |
+| Output | State element 1, encoded as 32-byte big-endian |
+
+`avg_counterparties` is included so `counterparty_bonus` is bound to on-chain `TxStats` data rather than left as a free witness value. Circuit v3 also commits `vc_weight`, `tx_weight`, and `repayment_weight`; the circuit enforces that the weights sum to 100. The same permutation is used by the native prover, the R1CS gadget, the WASM helper, and the SDK, and the in-circuit cost is about 492 constraints. Full parameter and cross-check details live in [zk-spec.md §4a](zk-spec.md#4a-commitment-poseidon).
 
 ### Alternative: Merkle leaf commitment
 
@@ -205,14 +194,16 @@ on-chain verification cost (a single BLS12-381 pairing check via CAP-0059).
 
 | Rust / Soroban type | Circuit encoding |
 | ------------------- | ---------------- |
-| `u32` | 32-bit integer in BN254 scalar field |
-| `i128` (`tx_volume_30d`) | Split into two `u64` limbs or range-check to protocol max |
-| `u32` (`avg_counterparties`) | 32-bit integer; only the `>= 10` comparison is constrained, value itself stays private |
-| `Address` | 32-byte public key hash as field element(s) |
-| `u64` (`last_updated`) | 64-bit integer |
-| `u32` (`computed_at_ledger`) | 32-bit integer |
+| `u32` | 32-bit integer in the BLS12-381 scalar field `Fr`; range-checked where required |
+| `i128` (`tx_volume_30d`, `total_repaid`) | Clamped to a non-negative `u64` in-circuit before field encoding |
+| `u32` (`avg_counterparties`) | 32-bit integer in `Fr`; used by the in-circuit bonus division |
+| `Address` | SHA-256 hash of the address XDR encoding, mapped into `Fr` |
+| `u64` (`last_updated`, `score_timestamp`, `current_timestamp`, `max_validity_window`) | 64-bit integer in `Fr` |
+| `u32` (`computed_at_ledger`, `snapshot_ledger`) | 32-bit integer in `Fr` |
+| `bool` (`stale`) | `0` or `1` |
+| `Fr` (`blinding`) | Canonical BLS12-381 scalar field element |
 
-All arithmetic in the circuit must use **integer division semantics** matching the contract (see [scoring-spec.md](scoring-spec.md)).
+Public inputs are passed to the verifier as 32-byte big-endian field elements: integers are left-padded, and each `Address` is hashed with SHA-256 over its XDR encoding. All arithmetic in the circuit uses **integer division semantics** matching the contract (see [scoring-spec.md](scoring-spec.md)).
 
 ---
 
@@ -222,7 +213,7 @@ Phase 4 provers run off-chain in browsers or Node.js. On-chain verification runs
 
 | System | Prover (WASM) | Verifier on Soroban | Proof size | Setup | Maturity on Stellar |
 | ------ | ------------- | ------------------- | ---------- | ----- | ------------------- |
-| **Groth16** (arkworks / circom-snarkjs) | ✅ arkworks-rs, snarkjs | ✅ [CAP-0059 BLS12-381 host fn](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0059.md); [soroban-examples/groth16_verifier](https://github.com/stellar/soroban-examples/tree/main/groth16_verifier) | ~192 bytes | Per-circuit trusted setup | **Best fit today** |
+| **Groth16** (arkworks) | ✅ `zk/circuit` + `packages/zk-wasm` | ✅ [CAP-0059 BLS12-381 host fn](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0059.md); implemented in `score-range-verifier` | **384 bytes** uncompressed (`A \|\| B \|\| C`) | Per-circuit trusted setup | **Implemented; production ceremony pending** |
 | **PLONK** (halo2) | ✅ halo2 WASM builds | ⚠️ No native PLONK host fn; verify in contract bytecode or wrap Groth16 wrapper | ~1–2 KB | Universal SRS (updatable) | Research path — prover OK, verifier costly |
 | **SP1 zkVM** (RISC Zero) | ✅ x86/RISC-V → STARK → Groth16 wrap | ✅ If wrapped to Groth16/BLS12-381 | Variable | Shared STARK setup + Groth16 layer | Good for **rapid prototyping** — prove Rust scoring code verbatim, wrap for chain |
 | **Noir** | ✅ `@noir-lang/noir_js` | ⚠️ Export to Groth16 backend for Soroban | Depends on backend | Backend-dependent | Ergonomic DSL; still needs Groth16 export for Stellar |
@@ -230,11 +221,11 @@ Phase 4 provers run off-chain in browsers or Node.js. On-chain verification runs
 
 ### Recommendation
 
-**Primary path:** Author the circuit in **Circom** or **arkworks** (Rust), generate Groth16 proofs with WASM-capable tooling, verify with a thin Soroban wrapper around Stellar's BLS12-381 pairing host functions.
+**Implemented path:** The circuits are written in **arkworks-rs** (Rust), compiled to WASM in `packages/zk-wasm`, and verified by `contracts/score-range-verifier` through Stellar's BLS12-381 pairing host functions (CAP-0059). Threshold and tier proofs use separate verification keys and both produce 384-byte uncompressed proofs.
 
 **Prototyping path:** Re-implement `compute_score` in SP1 or RISC Zero guest, prove execution correctness, compress to Groth16 for deployment. Useful to validate the scoring logic before optimizing constraint count.
 
-**Defer:** Pure halo2 on-chain verification until PLONK/BN254 verifier primitives are standardized on Soroban or until budget benchmarks show inline verification is affordable.
+**Defer:** Pure halo2/PLONK on-chain verification until the relevant verifier primitives are standardized on Soroban or until budget benchmarks show inline verification is affordable.
 
 ---
 
@@ -250,11 +241,11 @@ sequenceDiagram
 
     Subject->>CreditOracle: compute_score(subject)
     CreditOracle-->>Subject: ScoreRecord (via get_score)
-    Subject->>Prover: witness + threshold + public params
-    Prover-->>Subject: Groth16 proof + public inputs
+    Subject->>Prover: witness + threshold/tier + freshness inputs
+    Prover-->>Subject: 384-byte Groth16 proof + 8 public inputs
     Subject->>Lender: proof bundle (off-chain)
-    Lender->>Verifier: verify_score_range(proof, public_inputs)
-    Verifier-->>Lender: true / false
+    Lender->>Verifier: verify_score_range or verify_score_tier
+    Verifier-->>Lender: bool or verified tier
     Lender->>Lender: lending decision
 ```
 
@@ -262,27 +253,28 @@ sequenceDiagram
 
 | Component | Responsibility |
 | --------- | -------------- |
-| `score-range-verifier` (new Soroban contract) | Cryptographic verification only; returns `bool` |
-| `credit-oracle` (existing) | Source of truth for scores; unchanged in Phase 4 v1 |
-| Prover SDK (new TS/Rust crate) | Witness collection, proof generation, serialization |
-| Lender SDK | Calls verifier, enforces freshness policy, tracks replay nonces |
+| `score-range-verifier` (implemented Soroban contract) | Threshold and tier Groth16 verification, replay protection via `verify_and_consume`, and tier-threshold reads |
+| `credit-oracle` (existing contract) | Source of truth for scores, transaction stats, repayments, weights, and recency-decay configuration |
+| `zk/circuit` | arkworks threshold and tier circuits, Poseidon commitment, and separate depth-20 Merkle gadget |
+| `packages/zk-wasm` | WASM prover and Web Worker wrappers for proof generation and commitment computation |
+| `packages/sdk` | Witness collection, proof generation, verification helpers, and event subscriptions |
+| `packages/cli` | `stellar-did prove-score` command for generating and submitting threshold proofs |
+| Lender policy layer | Calls or simulates the verifier and enforces its own freshness and replay policy |
 
 ---
 
-## Soroban verifier contract sketch
+## Soroban verifier contract API
 
-The following is a **design sketch**, not deployed code. It follows the [soroban-examples Groth16 verifier](https://github.com/stellar/soroban-examples/tree/main/groth16_verifier) pattern.
+The verifier is implemented in `contracts/score-range-verifier` using Stellar CAP-0059 BLS12-381 host functions. Its public ABI is:
 
 ```rust
-#![no_std]
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, BytesN, Env};
+pub const PROOF_SIZE: u32 = 384;       // A (G1, 96) || B (G2, 192) || C (G1, 96)
+pub const NUM_PUBLIC_INPUTS: u32 = 8;
+pub const CIRCUIT_VERSION: u32 = 3;
+pub const TIER_THRESHOLDS: [u32; 3] = [600, 700, 800];
+pub const NO_TIER: u32 = 0;
 
-/// Fixed-size Groth16 proof encoding (BLS12-381): 192 bytes
-pub const PROOF_SIZE: u32 = 192;
-
-/// Public inputs hashed into the verification key domain.
 #[contracttype]
-#[derive(Clone)]
 pub struct ScoreRangePublicInputs {
     pub threshold: u32,
     pub subject: Address,
@@ -290,102 +282,107 @@ pub struct ScoreRangePublicInputs {
     pub score_commitment: BytesN<32>,
     pub snapshot_ledger: u32,
     pub domain_separator: BytesN<32>,
+    pub current_timestamp: u64,
+    pub max_validity_window: u64,
 }
 
-#[contract]
-pub struct ScoreRangeVerifier;
+// ScoreTierPublicInputs has the same eight-field shape with tier_level in place of threshold.
 
-#[contractimpl]
 impl ScoreRangeVerifier {
-    /// One-time setup: store verification key hash and circuit version.
-    pub fn initialize(env: Env, admin: Address, vk_hash: BytesN<32>, circuit_version: u32) {
-        // Store admin + vk_hash in instance storage
-    }
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        vk_hash: BytesN<32>,
+        circuit_version: u32,
+    ) -> Result<(), VerifierError>;
 
-    /// Verify a Groth16 proof that the committed score exceeds `threshold`.
-    ///
-    /// Returns `true` iff the proof is valid for the supplied public inputs.
-    /// Does not mutate state — lenders may simulate read-only.
     pub fn verify_score_range(
         env: Env,
-        proof: Bytes,                       // length must == PROOF_SIZE
+        proof: Bytes,
         public_inputs: ScoreRangePublicInputs,
-    ) -> bool {
-        // 1. Assert proof.len() == PROOF_SIZE
-        // 2. Load stored vk_hash; reject if circuit_version mismatch
-        // 3. Map public_inputs to field elements (canonical encoding)
-        // 4. Call BLS12-381 pairing host functions (CAP-0059)
-        // 5. Return pairing check result
-        true // placeholder
-    }
+    ) -> bool;
 
-    /// Optional: stateful verify with replay protection.
     pub fn verify_and_consume(
         env: Env,
         consumer: Address,
         proof: Bytes,
         public_inputs: ScoreRangePublicInputs,
         nonce: BytesN<32>,
-    ) -> bool {
-        // consumer.require_auth();
-        // proof_hash = SHA256(proof || public_inputs || nonce)
-        // panic if proof_hash already in Persistent storage
-        // else run verify_score_range, store proof_hash on success
-        true // placeholder
-    }
+    ) -> Result<bool, VerifierError>;
+
+    pub fn verify_score_tier(
+        env: Env,
+        proof: Bytes,
+        public_inputs: ScoreTierPublicInputs,
+    ) -> u32;
+
+    pub fn verify_tier_and_consume(
+        env: Env,
+        consumer: Address,
+        proof: Bytes,
+        public_inputs: ScoreTierPublicInputs,
+        nonce: BytesN<32>,
+    ) -> Result<u32, VerifierError>;
+
+    pub fn get_tier_thresholds(env: Env) -> Vec<u32>;
+    pub fn get_vk_hash(env: Env) -> Option<BytesN<32>>;
+    pub fn get_circuit_version(env: Env) -> Option<u32>;
+    pub fn get_admin(env: Env) -> Option<Address>;
 }
 ```
 
+`initialize` stores the admin, verification-key hash, and circuit version, and emits an `Init` event with `(admin, vk_hash, circuit_version)`. `verify_score_range` returns `true` only for a valid threshold proof whose public inputs match the invocation and whose stored circuit version equals `CIRCUIT_VERSION`; it does not mutate state. `verify_and_consume` adds `consumer.require_auth()`, hashes the proof, public inputs, and nonce, rejects already-consumed proofs, and records successful proofs for replay protection. The tier methods use the same pattern and return the verified tier (`1..=3`) or `NO_TIER` (`0`) when verification fails.
+
 ### Integration notes
 
-- Embed the **verification key** at compile time or load from storage; store only `vk_hash` on-chain for upgrade auditability.
-- Expose a **`circuit_version`** constant matching `domain_separator` in the circuit artifact.
-- Lenders should **simulate** `verify_score_range` before accepting off-chain proof bundles.
-- Benchmark proof verification against Soroban **resource limits** on testnet before mainnet deployment.
+- The contract embeds separate threshold and tier verification keys. The currently embedded keys are fixed-seed development keys from `generate_vk`; they must be replaced with ceremony output from [zk-trusted-setup.md](zk-trusted-setup.md) before mainnet.
+- `vk_hash` is stored for auditability and `CIRCUIT_VERSION` must match the circuit domain separators (`stellar-did-credit::score-gt-threshold::v3` and `stellar-did-credit::score-tier-band::v3`).
+- Proofs must be exactly 384 bytes. Malformed lengths are rejected before pairing verification.
+- Lenders may simulate `verify_score_range` or `verify_score_tier` for read-only checks, or call the corresponding `*_and_consume` method when they need on-chain replay protection.
+- Benchmark verification against Soroban resource limits on testnet before mainnet deployment.
 
 ---
 
 ## Off-chain prover workflow
 
 1. Subject (or wallet) calls `compute_score` on credit-oracle.
-2. Prover reads `get_score(subject)` plus raw `TxStats`, `RepaymentRecord`, and active weights.
-3. Prover constructs witness vector and public inputs for the chosen `threshold`.
-4. WASM prover (snarkjs or arkworks-wasm) generates Groth16 proof.
-5. Subject sends `{ proof, public_inputs, circuit_version }` to lender via API or QR.
-6. Lender simulates `verify_score_range` on Stellar RPC.
+2. Prover reads `get_score(subject)`, raw `TxStats`, `RepaymentRecord`, active scoring weights, recency-decay configuration, and the resolved `vc_points` needed by the circuit.
+3. Prover constructs the witness and the eight public inputs for the chosen threshold or tier, including the verifier's `current_timestamp` and `max_validity_window`.
+4. The WASM prover in `packages/zk-wasm` generates the 384-byte Groth16 proof and Poseidon `score_commitment`.
+5. Subject sends `{ proof, public_inputs, circuit_version }` to the lender via API or QR.
+6. The lender simulates `verify_score_range` or `verify_score_tier` on Stellar RPC, or submits a stateful `*_and_consume` call when replay protection is required.
 
 ### Proof bundle serialization (JSON)
 
 ```json
 {
-  "circuit_version": 1,
-  "proof": "<base64 192 bytes>",
+  "circuit_version": 3,
+  "proof": "<base64 384 bytes>",
   "public_inputs": {
     "threshold": 650,
     "subject": "G...",
     "credit_oracle_id": "C...",
     "score_commitment": "<hex 32 bytes>",
     "snapshot_ledger": 1234567,
-    "domain_separator": "<hex 32 bytes>"
+    "domain_separator": "<hex 32 bytes>",
+    "current_timestamp": 1700000000,
+    "max_validity_window": 3600
   }
 }
 ```
+
+For a tier proof, replace `threshold` with `tier_level` (`1` Bronze, `2` Silver, or `3` Gold) and use the tier circuit's domain separator.
 
 ---
 
 ## Open research questions
 
 1. **On-chain vs off-chain witness:** Is proving formula consistency sufficient for lenders, or is a Merkle proof against `Score(Address)` storage required?
-2. **Weight changes:** When admin applies new weights via timelock, must the circuit include weight commitments or read weights as public inputs?
-3. **Constraint budget:** What is the minimum constraint count for the full scoring formula with 32-bit range proofs on `score`?
-4. **i128 volume encoding:** Best practice for `tx_volume_30d` range checks without blowing up constraints?
-5. **Cross-contract VC count:** Once credit-oracle reads identity-oracle directly, should the witness include a cross-contract call proof or only the resolved `vc_count`?
-6. **Proof delegation:** Can a subject delegate proof generation to a mobile wallet without exporting raw score data to a third-party server?
-7. **Selective component disclosure:** Do lenders need component-level predicates (`repay_score > 80`) in v1 or only full-score range?
-8. **Ceremony operations:** Who runs the Groth16 trusted setup, and how is the resulting `vk_hash` governance-approved?
-9. **CAP-0074/0075 timeline:** Should Phase 4 wait for BN254/Poseidon host functions to simplify commitments inside the circuit?
-10. **Revocation interaction:** If a VC is revoked after proof generation, should lender policy re-check `is_verified` separately?
-11. **`avg_counterparties` binding:** `ScoreRecord` (returned by `get_score`) does not currently expose `avg_counterparties`, but the scoring formula's `counterparty_bonus` term depends on it. Should Phase 4 extend `ScoreRecord` with this field (contract change + deprecation path), or should the prover commit to `TxStats` separately and have the verifier check both commitments? The latter avoids a migration but adds a second commitment to manage; needs core-contributor input before circuit implementation starts.
+2. **Proof delegation:** Can a subject delegate proof generation to a mobile wallet without exporting raw score data to a third-party server?
+3. **Selective component disclosure:** Do lenders need component-level predicates (`repay_score > 80`) in addition to full-score thresholds and tiers?
+4. **Ceremony operations:** Who runs the Groth16 trusted setup, and how is the resulting `vk_hash` approved and published?
+5. **Revocation interaction:** If a VC is revoked after proof generation, should lender policy re-check `is_verified` separately?
+6. **End-to-end coverage:** Which testnet flows should gate mainnet beyond the current unit and contract tests, including proof replay rejection and SDK freshness inputs?
 
 ---
 
@@ -393,27 +390,29 @@ impl ScoreRangeVerifier {
 
 | Library / tool | Language | Use in Phase 4 | Notes |
 | -------------- | -------- | -------------- | ----- |
-| [ark-groth16](https://github.com/arkworks-rs/groth16) | Rust | Circuit + prover + vk generation | Native Rust; WASM via `wasm-pack` |
+| [ark-groth16](https://github.com/arkworks-rs/groth16) | Rust | Circuit + prover + vk generation | Implemented in `zk/circuit`; WASM via `wasm-pack` |
 | [circom + snarkjs](https://github.com/iden3/snarkjs) | Circom / JS | Circuit authoring; browser prover | Mature ecosystem; export vk for Soroban |
 | [halo2](https://github.com/privacy-scaling-explorations/halo2) | Rust | PLONK prover (WASM) | Defer on-chain PLONK verify |
 | [SP1 / RISC Zero](https://github.com/succinctlabs/sp1) | Rust | zkVM prototype of scoring | Wrap STARK proof to Groth16 for chain |
 | [Noir](https://noir-lang.org/) | Noir | DSL for predicates | Compile to Groth16 backend for Stellar |
-| [soroban-sdk BLS12-381](https://developers.stellar.org/docs/build/guides/conversions/address-auth) | Rust | Verifier contract | Check SDK version for host fn support |
-| [stellar/soroban-examples/groth16_verifier](https://github.com/stellar/soroban-examples/tree/main/groth16_verifier) | Rust | Reference verifier | Starting point for `score-range-verifier` |
+| [soroban-sdk BLS12-381](https://developers.stellar.org/docs/build/guides/conversions/address-auth) | Rust | Verifier contract | Implemented in `score-range-verifier` with CAP-0059 host functions |
+| [stellar/soroban-examples/groth16_verifier](https://github.com/stellar/soroban-examples/tree/main/groth16_verifier) | Rust | Reference verifier | Reference pattern for the implemented verifier |
 
 ---
 
-## Implementation roadmap (suggested)
+## Implementation roadmap
 
-| Step | Deliverable | Depends on |
-| ---- | ----------- | ---------- |
-| 1 | Constraint count estimate for score > T circuit | This document |
-| 2 | Circom/arkworks circuit + unit tests against scoring-spec vectors | Step 1 |
-| 3 | Groth16 ceremony + vk hash (tooling: [`zk-trusted-setup.md`](zk-trusted-setup.md); Phase 2 only, Phase 1 import still open) | Step 2 |
-| 4 | `score-range-verifier` Soroban contract + tests | Step 3, CAP-0059 |
-| 6 | End-to-end integration test (testnet) | Steps 4–5 |
-| 7 | CLI command (`stellar-did prove-score`) | Steps 4–5 |
-| 8 | Optional Merkle binding to on-chain `ScoreRecord` | Research Q1 |
+| Deliverable | Status |
+| ----------- | ------ |
+| Threshold scoring circuit in `zk/circuit` (arkworks, BLS12-381) | Complete |
+| Poseidon score commitment and tier-band circuit | Complete (v2) |
+| Scoring-weight, repayment, freshness, and decay-floor bindings | Complete (v3) |
+| `score-range-verifier` Soroban contract and tests | Complete |
+| WASM prover build pipeline and Web Worker wrappers | Complete |
+| SDK methods and `stellar-did prove-score` CLI command | Complete |
+| Production Groth16 trusted setup and embedded verification keys | Remaining; ceremony tooling exists in [`zk-trusted-setup.md`](zk-trusted-setup.md), Phase 1 import still open |
+| End-to-end testnet integration and replay-rejection coverage | Remaining |
+| Optional Merkle binding to on-chain `ScoreRecord` | Future research |
 
 ---
 
@@ -431,7 +430,9 @@ Single tracking view for Phase 4 completion. Each deliverable links to the GitHu
 | 79 | CLI command | #742 |
 | 85 | End-to-end integration test | #748 |
 
-- [ ] **Trusted setup ceremony + real verification key** — write `docs/zk-trusted-setup.md` and replace the placeholder VK embedded in `contracts/score-range-verifier` (key generation currently uses a fixed-seed dev RNG in `zk/circuit/src/bin/generate_vk.rs`). (#744, #732 — legacy #69)
+- [x] **Threshold and tier circuits, Poseidon commitment, and v3 bindings** — implemented in `zk/circuit` and measured at 4,762 constraints for the score circuit.
+- [x] **`score-range-verifier` Soroban contract** — implemented with CAP-0059 verification, 384-byte proof encoding, eight public inputs, tier verification, and replay protection.
+- [ ] **Trusted setup ceremony + production verification keys** — `docs/zk-trusted-setup.md` and the ceremony tooling exist, but the embedded threshold and tier VKs are still fixed-seed development keys from `zk/circuit/src/bin/generate_vk.rs` and must be replaced after a production ceremony. (#744, #732 — legacy #69)
 - [x] **WASM prover build pipeline** — `packages/zk-wasm` compiles `zk/circuit` with `wasm-pack`; the build runs in CI (`.github/workflows/ci.yml`). (#740 — legacy #77)
 - [x] **SDK methods** — `generateScoreProof()` and `verifyScoreProof()` in `packages/sdk/src/index.ts`. (#741 — legacy #78)
 - [x] **CLI command** — `stellar-did prove-score` in `packages/cli/src/index.ts`. (#742 — legacy #79)
@@ -484,48 +485,36 @@ const isValid = await sdk.verifyScoreProof(
 );
 
 if (isValid) {
-  console.log("Subject's score is verified to be >=", threshold);
+  console.log("Subject's score is verified to be >", threshold);
 }
 ```
 
-### Step 1: Constraint count estimate (score > T circuit)
+Callers integrating directly with `score-range-verifier` must also supply `current_timestamp` and `max_validity_window` alongside the other public inputs described above.
 
-The circuit is implemented in `zk/circuit/` (arkworks-rs, BLS12-381). The
-constraint budget below is derived from the actual R1CS constraints generated
-by the circuit.
+### Constraint counts
 
-| Circuit component | Constraint count |
-| ----------------- | ---------------- |
-| `score > threshold` range proof (32-bit) | ~33 |
-| `vc_score == min(vc_points, 100)` | ~14 |
-| `volume_score == min(tx_volume_30d / 1e8, 80)` (integer division + range) | ~34 |
-| `counterparty_bonus == min(avg_counterparties / 5, 20)` (integer division) | ~8 |
-| `tx_score == min(volume_score + counterparty_bonus, 100)` | ~14 |
-| `repayment_rate_score` (integer division, 2 levels) | ~46 |
-| `repayment_volume_score == min(total_repaid / 1e8, 100)` | ~34 |
-| `repay_score == (rr_score + rv_score) / 2` | ~1 |
-| `composite == (vc·w_vc + tx·w_tx + repay·w_repay) / 100` | ~14 |
-| `score == 300 + composite·550 / 100` | ~14 |
-| Pedersen commitment binding (8 fields × 2 coords) | ~16 |
-| **Total** | **~228** |
+The score circuits are implemented in `zk/circuit/` with arkworks-rs on BLS12-381. The measured R1CS counts are:
 
-This is well within Soroban's resource limits for on-chain verification
-(Groth16 verification on BLS12-381 via CAP-0059 host functions is a single
-pairing check, independent of circuit size). The prover runs off-chain in WASM,
-so the constraint count only affects proof generation time, not on-chain cost.
+| Circuit | Measured constraints | Budget |
+| ------- | -------------------- | ------ |
+| Threshold/tier shared score core (`ScoreCircuit` / `ScoreTierCircuit`) | **4,762** | **9,000** (`MAX_CONSTRAINTS`) |
+| Depth-20 Merkle membership gadget (separate, not part of the score circuit) | **4,801** | **8,000** (`MERKLE_CONSTRAINT_BUDGET`) |
 
-**Open Q #11 resolution:** `avg_counterparties` is bound into the Pedersen
-commitment preimage (8 committed fields) rather than a separate `TxStats`
-commitment. See [ADR-001](adr-001-avg-counterparties-binding.md).
+For history, the pre-Poseidon baseline was 8,235 constraints. The Poseidon commitment added 417 constraints and raised the count to 8,652; later exact min/remainder/bound gadgets reduced the score circuit to 4,762. The separate depth-20 Merkle gadget remains measured on its own and is not included in the score-circuit total.
+
+Groth16 verification on BLS12-381 through CAP-0059 is a single pairing check and is independent of circuit size. The prover runs off-chain in WASM, so the constraint count affects proof generation time rather than on-chain verification cost.
+
+`avg_counterparties` is one of the 11 score fields committed in the Poseidon preimage, so `counterparty_bonus` cannot be inflated without breaking the commitment. Circuit v3 also commits the three scoring weights and enforces that they sum to 100.
 
 ---
 
 ## References
 
+- [ZK Circuit Specification](zk-spec.md) — circuit v3, public inputs, Poseidon parameters, and verifier ABI
 - [Scoring Specification](scoring-spec.md) — canonical formula
+- [Groth16 Trusted Setup](zk-trusted-setup.md) — ceremony tooling and production key checklist
 - [Architecture Overview](architecture.md) — contract roles
 - [CAP-0059 — BLS12-381 on Soroban](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0059.md)
-- [CAP-0074 — BN254 elliptic curve](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0074.md)
 - [CAP-0075 — Poseidon hash](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0075.md)
 - [Stellar Soroban Groth16 verifier example](https://github.com/stellar/soroban-examples/tree/main/groth16_verifier)
 - [Stellar software versions](https://developers.stellar.org/docs/networks/software-versions)
