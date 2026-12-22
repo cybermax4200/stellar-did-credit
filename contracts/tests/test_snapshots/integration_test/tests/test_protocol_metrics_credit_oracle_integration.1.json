@@ -561,7 +561,7 @@
                         "symbol": "computed_at_ledger"
                       },
                       "val": {
-                        "u32": 0
+                        "u32": 1
                       }
                     },
                     {
@@ -1241,7 +1241,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolMetrics"
+                              "symbol": "DisputeCounts"
                             }
                           ]
                         },
@@ -1249,29 +1249,26 @@
                           "map": [
                             {
                               "key": {
-                                "symbol": "total_borrowers"
+                                "symbol": "accepted"
                               },
                               "val": {
-                                "u64": 2
+                                "u64": 0
                               }
                             },
                             {
                               "key": {
-                                "symbol": "total_repayments_count"
+                                "symbol": "pending"
                               },
                               "val": {
-                                "u64": 3
+                                "u64": 0
                               }
                             },
                             {
                               "key": {
-                                "symbol": "total_volume_scored"
+                                "symbol": "rejected"
                               },
                               "val": {
-                                "i128": {
-                                  "hi": 0,
-                                  "lo": 1300000000
-                                }
+                                "u64": 0
                               }
                             }
                           ]
@@ -1281,7 +1278,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolStats"
+                              "symbol": "ProtocolCounters"
                             }
                           ]
                         },
@@ -1302,6 +1299,17 @@
                               "val": {
                                 "u64": 2
                               }
+                            },
+                            {
+                              "key": {
+                                "symbol": "total_volume_scored"
+                              },
+                              "val": {
+                                "i128": {
+                                  "hi": 0,
+                                  "lo": 1300000000
+                                }
+                              }
                             }
                           ]
                         }
@@ -1315,7 +1323,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]

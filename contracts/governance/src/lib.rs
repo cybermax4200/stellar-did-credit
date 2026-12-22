@@ -1231,7 +1231,7 @@ impl Governance {
         // `set_voter_weight` replaces (rather than adds to) any existing
         // weight so the aggregate remains an accurate basis for
         // percentage-based quorum calculations, and emits `VoterReg`.
-        set_voter_weight(&env, voter, weight, true);
+        set_voter_weight(&env, voter, weight, true)?;
 
         Ok(())
     }
@@ -1262,7 +1262,7 @@ impl Governance {
         admin.require_auth();
 
         // Zero removes the voter; emits `VoterUpd` either way.
-        set_voter_weight(&env, voter, weight, false);
+        set_voter_weight(&env, voter, weight, false)?;
 
         Ok(())
     }

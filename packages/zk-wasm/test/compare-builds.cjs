@@ -11,14 +11,14 @@ const baseline = require(path.join(baselineDir, 'zk_wasm.js'));
 const optimized = require(path.join(optimizedDir, 'zk_wasm.js'));
 
 const bytes = new Uint8Array(32);
-const args = [50, 50_000_000_000, 10, 50, 100, 20_000_000_000, 40, 30, 30,
+const args = [50, 50_000_000_000, 10, 50, 100, 20_000_000_000, 40, 30, 30, 300,
   10, 1_700_000_000n, 1234567, false, 42, 600, bytes, bytes, 12345, bytes];
 const originalProof = baseline.generate_score_proof(...args);
 const optimizedProof = optimized.generate_score_proof(...args);
 assert.equal(originalProof.length, 384);
 assert.deepEqual(optimizedProof, originalProof, 'optimization changed the generated proof');
 assert.equal(crypto.createHash('sha256').update(optimizedProof).digest('hex'),
-  'a93e3919af69b8bd7ef729e612f2932fb439e23ca31e797705d31bd568cd0f90',
+  'b5f3dd350d6876d7d5e8a169854a732b81a282b9c65459b6543855c5a05dc409',
   'proof differs from the cryptographically verified circuit fixture');
 assert.ok(optimizedWasm.length <= baselineWasm.length * 0.7,
   `optimized WASM ${optimizedWasm.length} is not at least 30% smaller than ${baselineWasm.length}`);

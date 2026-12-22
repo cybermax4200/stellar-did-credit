@@ -21,7 +21,7 @@
                   "bytes": "abababababababababababababababababababababababababababababababab"
                 },
                 {
-                  "u32": 2
+                  "u32": 3
                 }
               ]
             }
@@ -48,7 +48,7 @@
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM"
                 },
                 {
-                  "bytes": "150976a40b70898699b6dc4e3c429fb1efa7a5293d89652e7e5c4df8c4e9e3487b1b29a5e6e4e64599e2fc8573f131e60f1f9d5d9aa3fe9fe1ec260e4fe2c3c990bdec72c1ec7bac25289313cae7fc5406ada7d57a22b998675f0f085ad815c801a2eed5edc7aacde78ac7ffb11653eb81608b2e80a7b3211ea63a42f156c6fb8f09cd066466218755f2afb597af99e90ab58e8296dd704d64f0563c6ecc0873e5c9cc745dc97a78350174c765ee1527a704fef5d1fae9239f828c9cf3b0222712b53534f170db69891063c0ee29c1197d2aef7f9cefa087c576b80ddc9a0f5418c3549d5a793fe91891ce193561469f121c646313a1c4a946d0a6120793f23d9a55297cdd40ae5ba2a9d06bfbef49ee9f281c668779116a49467e9895bc2786016bad0f324cdbe5b614dcf35ae096db6c39ac737ef2373744f055b8d7557ff7dce1bc44dc092828248e2d45e2ac85b60a2baab7ce8284cc31581620077be0e1b08b21c518a5bef76ea2f08fdafed540402f44123121ada915ced8a4e5ae5c09"
+                  "bytes": "043b3ca2d1f767b968679f34d76a0aaf2227483e2b879ab46cef77610fdcbf0964ca5bc114345eab5f43369b4076a56f11475acabee3b1c7b967d3059f137edcbe00258351d11a443f54e928872ea1ccbd3c45f5178d9f484ee6cfa872a013231070a1199979ff154bee10abe76c45ccefd6a0556f195d8a67f683d9ad542421a73c55356fb0deef5a768ea3a88f5a7818c643dcf36f30627152709bf9f7fbea894ad913ddae74daa7f44c7c7a0ca116ed3e9a09c223bfcbd96ba0e9e834def6014691666dc5d27dd536ac6f3495b7ea33080f3ebc10e07a7b206b0aaad11ecaead74c89152f2ca791731bef9e4b2394129f49fc22995b5fa2ca83839181cab0f2047c30fe3a6a817d898e2dff2bcf85885f6e0544e1c9a294ea660c1ed592b105f4b03e7c21cd7f7ba807b22ec70a43e4510f67c182182c636e1f257c88bd18a0f2aeb32f3a20fc6e9c381b7719431303bf07118363ac6bf892c3c1e86140ebb3347632e1abf2e05f2b381314615ff4859ec76a14c0fabe5e558f99470ca579"
                 },
                 {
                   "map": [
@@ -89,7 +89,7 @@
                         "symbol": "score_commitment"
                       },
                       "val": {
-                        "bytes": "353d66f7722667f8eeb6000c417883172f1ac2ae5d59cb20bc2d9671a182c2d1"
+                        "bytes": "1f273b21d3156b9c59899bdb76e56ddf500219e8e9f796eda717fc4df4c73883"
                       }
                     },
                     {
@@ -150,7 +150,7 @@
                   "symbol": "ConsumedProof"
                 },
                 {
-                  "bytes": "e1b7569257c95a020d6290dce0db9c31900c0fb0ded4deffaa92cd6412f1f748"
+                  "bytes": "53b5959fffb4e81c236365d274d2716d11608d86b6166fa44d866f0d3da83c4b"
                 }
               ]
             },
@@ -170,7 +170,7 @@
                       "symbol": "ConsumedProof"
                     },
                     {
-                      "bytes": "e1b7569257c95a020d6290dce0db9c31900c0fb0ded4deffaa92cd6412f1f748"
+                      "bytes": "53b5959fffb4e81c236365d274d2716d11608d86b6166fa44d866f0d3da83c4b"
                     }
                   ]
                 },
@@ -229,7 +229,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       },
                       {

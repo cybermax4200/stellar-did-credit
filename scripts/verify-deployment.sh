@@ -4,7 +4,7 @@ set -euo pipefail
 NETWORK="${NETWORK:-mainnet}"
 
 # Look for deployments file
-DEPLOYMENTS_FILE="deployments.${NETWORK}.json"
+DEPLOYMENTS_FILE="${DEPLOYMENTS_FILE:-deployments.${NETWORK}.json}"
 
 if [ ! -f "$DEPLOYMENTS_FILE" ]; then
     echo "Error: $DEPLOYMENTS_FILE not found."
