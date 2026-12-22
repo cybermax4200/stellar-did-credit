@@ -65,7 +65,7 @@
                   "symbol": "tx_stats"
                 },
                 {
-                  "bool": true
+                  "bool": false
                 }
               ]
             }
@@ -182,7 +182,7 @@
                   "map": [
                     {
                       "key": {
-                        "symbol": "filed_at_ledger"
+                        "symbol": "created_at_ledger"
                       },
                       "val": {
                         "u32": 0
@@ -278,7 +278,7 @@
                   "map": [
                     {
                       "key": {
-                        "symbol": "filed_at_ledger"
+                        "symbol": "created_at_ledger"
                       },
                       "val": {
                         "u32": 0
@@ -307,7 +307,7 @@
                       "val": {
                         "vec": [
                           {
-                            "symbol": "Resolved"
+                            "symbol": "Rejected"
                           }
                         ]
                       }
@@ -480,7 +480,7 @@
                                 "symbol": "accepted"
                               },
                               "val": {
-                                "u64": 2
+                                "u64": 1
                               }
                             },
                             {
@@ -496,7 +496,7 @@
                                 "symbol": "rejected"
                               },
                               "val": {
-                                "u64": 0
+                                "u64": 1
                               }
                             }
                           ]
@@ -511,7 +511,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]

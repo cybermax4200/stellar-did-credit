@@ -928,7 +928,7 @@ describe("Dead-letter queue", () => {
       const healthUrl = `http://127.0.0.1:${address.port}/health`;
       const readHealth = (): Promise<HealthSnapshot> =>
         new Promise((resolve, reject) => {
-          http.get(healthUrl, (res) => {
+          http.get(healthUrl, { agent: false }, (res) => {
             let body = "";
             res.on("data", (chunk) => {
               body += chunk;

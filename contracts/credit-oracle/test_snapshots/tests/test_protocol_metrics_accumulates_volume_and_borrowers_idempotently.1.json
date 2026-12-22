@@ -583,7 +583,7 @@
                         "symbol": "computed_at_ledger"
                       },
                       "val": {
-                        "u32": 0
+                        "u32": 1
                       }
                     },
                     {
@@ -1293,7 +1293,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolMetrics"
+                              "symbol": "DisputeCounts"
                             }
                           ]
                         },
@@ -1301,7 +1301,44 @@
                           "map": [
                             {
                               "key": {
-                                "symbol": "total_borrowers"
+                                "symbol": "accepted"
+                              },
+                              "val": {
+                                "u64": 0
+                              }
+                            },
+                            {
+                              "key": {
+                                "symbol": "pending"
+                              },
+                              "val": {
+                                "u64": 0
+                              }
+                            },
+                            {
+                              "key": {
+                                "symbol": "rejected"
+                              },
+                              "val": {
+                                "u64": 0
+                              }
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "key": {
+                          "vec": [
+                            {
+                              "symbol": "ProtocolCounters"
+                            }
+                          ]
+                        },
+                        "val": {
+                          "map": [
+                            {
+                              "key": {
+                                "symbol": "total_repayments_recorded"
                               },
                               "val": {
                                 "u64": 2
@@ -1309,7 +1346,7 @@
                             },
                             {
                               "key": {
-                                "symbol": "total_repayments_count"
+                                "symbol": "total_subjects_scored"
                               },
                               "val": {
                                 "u64": 2
@@ -1333,41 +1370,12 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolStats"
-                            }
-                          ]
-                        },
-                        "val": {
-                          "map": [
-                            {
-                              "key": {
-                                "symbol": "total_repayments_recorded"
-                              },
-                              "val": {
-                                "u64": 2
-                              }
-                            },
-                            {
-                              "key": {
-                                "symbol": "total_subjects_scored"
-                              },
-                              "val": {
-                                "u64": 2
-                              }
-                            }
-                          ]
-                        }
-                      },
-                      {
-                        "key": {
-                          "vec": [
-                            {
                               "symbol": "StorageVersion"
                             }
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]

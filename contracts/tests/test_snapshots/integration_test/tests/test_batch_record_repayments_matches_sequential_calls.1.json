@@ -3629,7 +3629,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolMetrics"
+                              "symbol": "DisputeCounts"
                             }
                           ]
                         },
@@ -3637,7 +3637,7 @@
                           "map": [
                             {
                               "key": {
-                                "symbol": "total_borrowers"
+                                "symbol": "accepted"
                               },
                               "val": {
                                 "u64": 0
@@ -3645,21 +3645,18 @@
                             },
                             {
                               "key": {
-                                "symbol": "total_repayments_count"
+                                "symbol": "pending"
                               },
                               "val": {
-                                "u64": 50
+                                "u64": 0
                               }
                             },
                             {
                               "key": {
-                                "symbol": "total_volume_scored"
+                                "symbol": "rejected"
                               },
                               "val": {
-                                "i128": {
-                                  "hi": 0,
-                                  "lo": 0
-                                }
+                                "u64": 0
                               }
                             }
                           ]
@@ -3669,7 +3666,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolStats"
+                              "symbol": "ProtocolCounters"
                             }
                           ]
                         },
@@ -3690,6 +3687,17 @@
                               "val": {
                                 "u64": 0
                               }
+                            },
+                            {
+                              "key": {
+                                "symbol": "total_volume_scored"
+                              },
+                              "val": {
+                                "i128": {
+                                  "hi": 0,
+                                  "lo": 0
+                                }
+                              }
                             }
                           ]
                         }
@@ -3703,7 +3711,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]
@@ -4111,7 +4119,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolMetrics"
+                              "symbol": "DisputeCounts"
                             }
                           ]
                         },
@@ -4119,7 +4127,7 @@
                           "map": [
                             {
                               "key": {
-                                "symbol": "total_borrowers"
+                                "symbol": "accepted"
                               },
                               "val": {
                                 "u64": 0
@@ -4127,21 +4135,18 @@
                             },
                             {
                               "key": {
-                                "symbol": "total_repayments_count"
+                                "symbol": "pending"
                               },
                               "val": {
-                                "u64": 50
+                                "u64": 0
                               }
                             },
                             {
                               "key": {
-                                "symbol": "total_volume_scored"
+                                "symbol": "rejected"
                               },
                               "val": {
-                                "i128": {
-                                  "hi": 0,
-                                  "lo": 0
-                                }
+                                "u64": 0
                               }
                             }
                           ]
@@ -4151,7 +4156,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolStats"
+                              "symbol": "ProtocolCounters"
                             }
                           ]
                         },
@@ -4172,6 +4177,17 @@
                               "val": {
                                 "u64": 0
                               }
+                            },
+                            {
+                              "key": {
+                                "symbol": "total_volume_scored"
+                              },
+                              "val": {
+                                "i128": {
+                                  "hi": 0,
+                                  "lo": 0
+                                }
+                              }
                             }
                           ]
                         }
@@ -4185,7 +4201,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]

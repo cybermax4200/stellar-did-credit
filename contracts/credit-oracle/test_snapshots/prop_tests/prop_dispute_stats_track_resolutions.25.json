@@ -269,7 +269,7 @@
                   "symbol": "repayment"
                 },
                 {
-                  "bool": false
+                  "bool": true
                 }
               ]
             }
@@ -318,6 +318,57 @@
                 },
                 {
                   "symbol": "vc_count"
+                },
+                {
+                  "bool": false
+                }
+              ]
+            }
+          },
+          "sub_invocations": []
+        }
+      ]
+    ],
+    [],
+    [
+      [
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
+        {
+          "function": {
+            "contract_fn": {
+              "contract_address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+              "function_name": "flag_score_input",
+              "args": [
+                {
+                  "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+                },
+                {
+                  "symbol": "tx_stats"
+                },
+                {
+                  "string": "property test"
+                }
+              ]
+            }
+          },
+          "sub_invocations": []
+        }
+      ]
+    ],
+    [
+      [
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+        {
+          "function": {
+            "contract_fn": {
+              "contract_address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+              "function_name": "resolve_dispute",
+              "args": [
+                {
+                  "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+                },
+                {
+                  "symbol": "tx_stats"
                 },
                 {
                   "bool": true
@@ -386,7 +437,7 @@
                   "map": [
                     {
                       "key": {
-                        "symbol": "filed_at_ledger"
+                        "symbol": "created_at_ledger"
                       },
                       "val": {
                         "u32": 0
@@ -415,7 +466,7 @@
                       "val": {
                         "vec": [
                           {
-                            "symbol": "Rejected"
+                            "symbol": "Resolved"
                           }
                         ]
                       }
@@ -482,7 +533,7 @@
                   "map": [
                     {
                       "key": {
-                        "symbol": "filed_at_ledger"
+                        "symbol": "created_at_ledger"
                       },
                       "val": {
                         "u32": 0
@@ -511,7 +562,7 @@
                       "val": {
                         "vec": [
                           {
-                            "symbol": "Rejected"
+                            "symbol": "Resolved"
                           }
                         ]
                       }
@@ -578,7 +629,7 @@
                   "map": [
                     {
                       "key": {
-                        "symbol": "filed_at_ledger"
+                        "symbol": "created_at_ledger"
                       },
                       "val": {
                         "u32": 0
@@ -607,7 +658,7 @@
                       "val": {
                         "vec": [
                           {
-                            "symbol": "Resolved"
+                            "symbol": "Rejected"
                           }
                         ]
                       }
@@ -783,7 +834,7 @@
                                 "symbol": "accepted"
                               },
                               "val": {
-                                "u64": 3
+                                "u64": 4
                               }
                             },
                             {
@@ -814,7 +865,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]
@@ -1014,6 +1065,39 @@
                 "key": {
                   "ledger_key_nonce": {
                     "nonce": 5806905060045992000
+                  }
+                },
+                "durability": "temporary",
+                "val": "void"
+              }
+            },
+            "ext": "v0"
+          },
+          6311999
+        ]
+      ],
+      [
+        {
+          "contract_data": {
+            "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+            "key": {
+              "ledger_key_nonce": {
+                "nonce": 7270604957039011794
+              }
+            },
+            "durability": "temporary"
+          }
+        },
+        [
+          {
+            "last_modified_ledger_seq": 0,
+            "data": {
+              "contract_data": {
+                "ext": "v0",
+                "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+                "key": {
+                  "ledger_key_nonce": {
+                    "nonce": 7270604957039011794
                   }
                 },
                 "durability": "temporary",
@@ -1245,6 +1329,39 @@
                 "key": {
                   "ledger_key_nonce": {
                     "nonce": 6277191135259896685
+                  }
+                },
+                "durability": "temporary",
+                "val": "void"
+              }
+            },
+            "ext": "v0"
+          },
+          6311999
+        ]
+      ],
+      [
+        {
+          "contract_data": {
+            "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
+            "key": {
+              "ledger_key_nonce": {
+                "nonce": 6517132746326325848
+              }
+            },
+            "durability": "temporary"
+          }
+        },
+        [
+          {
+            "last_modified_ledger_seq": 0,
+            "data": {
+              "contract_data": {
+                "ext": "v0",
+                "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
+                "key": {
+                  "ledger_key_nonce": {
+                    "nonce": 6517132746326325848
                   }
                 },
                 "durability": "temporary",

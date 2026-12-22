@@ -4,6 +4,7 @@ const ignoredAdvisories = new Set(["GHSA-vfj7-8cjw-p6xm"]);
 const audit = spawnSync("pnpm audit --audit-level=high --json", {
   encoding: "utf8",
   shell: true,
+  maxBuffer: 10 * 1024 * 1024,
 });
 
 if (audit.error) {

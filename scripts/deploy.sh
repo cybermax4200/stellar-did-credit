@@ -236,7 +236,7 @@ fi
 # Validate deployer key
 # ---------------------------------------------------------------------------
 DEPLOYER_ADDRESS=$(stellar keys address "$SOURCE" 2>&1) || true
-if [[ ! "$DEPLOYER_ADDRESS" =~ ^G[A-Z2-7]{54}$ ]]; then
+if [[ ! "$DEPLOYER_ADDRESS" =~ ^G[A-Z2-7]{55}$ ]]; then
   echo "Error: '$SOURCE' key not found. Run: stellar keys generate --global $SOURCE --network $NETWORK" >&2
   exit 1
 fi
@@ -373,7 +373,7 @@ echo " -> Governance wired as credit-oracle admin."
 
 echo "8. Running final deployment verification..."
 if [ -x "./scripts/verify-deployment.sh" ]; then
-  if ! ./scripts/verify-deployment.sh; then
+  if ! NETWORK="$NETWORK" DEPLOYMENTS_FILE="$DEPLOYMENTS_FILE" ./scripts/verify-deployment.sh; then
     echo "ERROR: Final wiring verification failed." >&2
     exit 1
   fi

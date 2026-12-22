@@ -1238,7 +1238,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolMetrics"
+                              "symbol": "DisputeCounts"
                             }
                           ]
                         },
@@ -1246,29 +1246,26 @@
                           "map": [
                             {
                               "key": {
-                                "symbol": "total_borrowers"
+                                "symbol": "accepted"
                               },
                               "val": {
-                                "u64": 1
+                                "u64": 0
                               }
                             },
                             {
                               "key": {
-                                "symbol": "total_repayments_count"
+                                "symbol": "pending"
                               },
                               "val": {
-                                "u64": 8
+                                "u64": 0
                               }
                             },
                             {
                               "key": {
-                                "symbol": "total_volume_scored"
+                                "symbol": "rejected"
                               },
                               "val": {
-                                "i128": {
-                                  "hi": 0,
-                                  "lo": 3000000000
-                                }
+                                "u64": 0
                               }
                             }
                           ]
@@ -1278,7 +1275,7 @@
                         "key": {
                           "vec": [
                             {
-                              "symbol": "ProtocolStats"
+                              "symbol": "ProtocolCounters"
                             }
                           ]
                         },
@@ -1299,6 +1296,17 @@
                               "val": {
                                 "u64": 1
                               }
+                            },
+                            {
+                              "key": {
+                                "symbol": "total_volume_scored"
+                              },
+                              "val": {
+                                "i128": {
+                                  "hi": 0,
+                                  "lo": 3000000000
+                                }
+                              }
                             }
                           ]
                         }
@@ -1312,7 +1320,7 @@
                           ]
                         },
                         "val": {
-                          "u32": 2
+                          "u32": 3
                         }
                       }
                     ]

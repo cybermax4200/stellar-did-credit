@@ -21,7 +21,7 @@ cat > "$workdir/bin/stellar" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == "keys" && "$2" == "address" ]]; then
-  echo "GTESTDEPLOYERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  echo "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
   exit 0
 fi
 if [[ "$1" == "contract" && "$2" == "build" ]]; then
@@ -29,6 +29,14 @@ if [[ "$1" == "contract" && "$2" == "build" ]]; then
 fi
 if [[ "$1" == "contract" && "$2" == "deploy" ]]; then
   echo "CDEPLOYED123"
+  exit 0
+fi
+if [[ "$1" == "contract" && "$2" == "invoke" ]]; then
+  case "$*" in
+    *"get_revocation_registry"*) echo "CREVOC123" ;;
+    *"get_identity_oracle"*) echo "CIDENTITY123" ;;
+    *"get_admin"*) echo "CDEPLOYED123" ;;
+  esac
   exit 0
 fi
 printf 'unexpected stellar invocation: %s\n' "$*" >&2
