@@ -8,7 +8,7 @@ const root = path.resolve('pkg-web');
 const browser = process.env.CHROME_BIN || (process.platform === 'darwin'
   ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const bytes = new Uint8Array(32);
-const args = [50, 50_000_000_000, 10, 50, 100, 20_000_000_000, 40, 30, 30,
+const args = [50, 50_000_000_000, 10, 50, 100, 20_000_000_000, 40, 30, 30, 300,
   10, 1_700_000_000n, 1234567, false, 42, 600, bytes, bytes, 12345, bytes];
 const expected = Buffer.from(require(path.resolve('pkg/zk_wasm.js')).generate_score_proof(...args)).toString('hex');
 const html = `<!doctype html><script type="module">
@@ -16,7 +16,7 @@ import init, { generate_score_proof } from '/zk_wasm.js';
 try {
   await init();
   const b = new Uint8Array(32);
-  const proof = generate_score_proof(50, 50000000000, 10, 50, 100, 20000000000, 40, 30, 30,
+  const proof = generate_score_proof(50, 50000000000, 10, 50, 100, 20000000000, 40, 30, 30, 300,
     10, 1700000000n, 1234567, false, 42, 600, b, b, 12345, b);
   await fetch('/result', { method: 'POST', body: Array.from(proof, x => x.toString(16).padStart(2, '0')).join('') });
 } catch (e) { await fetch('/error', { method: 'POST', body: String(e) }); }
